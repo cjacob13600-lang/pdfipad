@@ -99,6 +99,8 @@ const P = {
   merge: '<path d="M7 4v5c0 3 5 4 5 7v4M17 4v5c0 3-5 4-5 7"/><path d="m9 18 3 3 3-3"/>',
   convert: '<path d="M4 7h13l-3-3M20 17H7l3 3"/>',
   wifi: '<path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.6 15.8a5 5 0 0 1 6.8 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/>',
+  cloudDl: '<path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 9.5a4 4 0 0 1-.5 8.5M12 11v8m-3-3 3 3 3-3"/>',
+  logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.8-3.5M4 4v4h4M4 13a8 8 0 0 0 14.8 3.5M20 20v-4h-4"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/>',
   play: '<path d="M7 4.5v15l12-7.5z"/>',

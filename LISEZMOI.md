@@ -1,6 +1,6 @@
 # PDFipad
 
-Gestionnaire de documents et éditeur PDF pour iPad Pro, sous forme de web app installable (PWA). Son ergonomie reprend celle de « Documents » de Readdle, sans en reprendre la marque. Les fichiers restent stockés **sur l'iPad**, dans le stockage de l'application ; rien n'est envoyé sur un serveur.
+Gestionnaire de documents et éditeur PDF pour iPad Pro, sous forme de web app installable (PWA). Son ergonomie reprend celle de « Documents » de Readdle, sans en reprendre la marque. Chaque utilisateur se connecte avec **son** compte Google : ses fichiers sont enregistrés dans **son** Google Drive et synchronisés entre ses appareils (PC, iPad), avec une copie locale pour travailler hors ligne.
 
 ## Fonctions
 
@@ -53,19 +53,50 @@ powershell -ExecutionPolicy Bypass -File "C:\Outils Claude\PDFipad\serve.ps1"
 ```
 Puis ouvrir http://localhost:8080 dans Chrome ou Edge.
 
+## Compte Google, synchronisation et sécurité
+
+- **Connexion obligatoire** : sans compte Google autorisé, l'application n'affiche que l'écran de connexion.
+- **Un compte = un espace** : chaque utilisateur ne voit que les fichiers de son propre Google Drive. Sur un même appareil, chaque compte a sa propre base locale ; rien n'est jamais mélangé.
+- **Accès minimal** : PDFipad ne demande que deux autorisations, `drive.file` (les fichiers qu'il a créés) et `drive.appdata` (son dossier caché). Il ne voit pas le reste du Drive.
+- **Où sont les fichiers** : dans Google Drive, dossier **PDFipad** (vrais dossiers et fichiers, avec leurs noms). Les annotations modifiables, les PDF d'origine et les réglages partagés (tampons, signatures, styles) sont dans le dossier caché de l'application.
+- **Hors ligne** : une copie reste sur l'appareil. Les modifications sont envoyées dès le retour de la connexion. Réglages → « Hors ligne » permet de télécharger tous les fichiers ou seulement ceux qu'on ouvre.
+- **Conflits** : si un même fichier est modifié sur deux appareils avant synchronisation, la version de l'appareil est conservée en copie « (conflit) ».
+- **Suppression définitive** : le fichier part dans la corbeille de Google Drive, récupérable 30 jours.
+- **Déconnexion** (touchez votre nom en bas de la barre latérale) : efface les documents de l'appareil. Ils restent dans Google Drive.
+- La connexion Google dure une heure. Ensuite, un bandeau propose de se reconnecter, en une touche. Le travail continue en attendant.
+- Aucun mot de passe ni « code secret » n'est stocké dans l'application ou sur GitHub. L'ID client Google de `js/config.js` est public par nature.
+
+### Configuration Google (une seule fois, par l'administrateur de l'app)
+
+1. Sur console.cloud.google.com, créer un projet **PDFipad**.
+2. Dans **API et services → Bibliothèque**, activer **Google Drive API**.
+3. Dans **Google Auth Platform**, déclarer l'application : nom PDFipad, audience **Externe**.
+4. Dans **Audience**, laisser le statut sur **Test** et ajouter les adresses autorisées dans **Utilisateurs test** (100 au maximum). Seules ces adresses peuvent se connecter.
+5. Dans **Accès aux données**, ajouter les autorisations `.../auth/drive.file` et `.../auth/drive.appdata`.
+6. Dans **Clients**, créer un client **Application Web** :
+   - origines JavaScript autorisées : `https://cjacob13600-lang.github.io` et `http://localhost:8080` ;
+   - URI de redirection autorisés : `https://cjacob13600-lang.github.io/pdfipad/oauth.html` et `http://localhost:8080/oauth.html`.
+7. Copier l'ID client dans `js/config.js` (`googleClientId`), puis publier.
+
+### Donner accès à un collaborateur
+
+1. Ajouter son adresse Google dans **Utilisateurs test** (console Google, Google Auth Platform → Audience).
+2. Lui envoyer l'adresse de l'application. Il se connecte avec son propre compte : ses documents vont dans son propre Drive, séparés des vôtres.
+
 ## Installer sur l'iPad
 
-Safari n'installe une web app que si elle est servie en **HTTPS**. Il faut donc héberger le dossier (sauf `serve.ps1` et ce fichier) sur un serveur HTTPS. Il peut s'agir d'un serveur interne de l'entreprise, de GitHub Pages ou de Netlify, par exemple. Ensuite, sur l'iPad :
+Safari n'installe une web app que si elle est servie en **HTTPS**. L'application est publiée sur https://cjacob13600-lang.github.io/pdfipad/. Ensuite, sur l'iPad :
 
 1. Ouvrir l'adresse dans **Safari**.
 2. Bouton Partager → **Sur l'écran d'accueil**.
-3. Lancer PDFipad depuis l'icône : l'app s'ouvre en plein écran et fonctionne hors ligne.
+3. Lancer PDFipad depuis l'icône et se connecter avec son compte Google.
 
 Pour publier une mise à jour, changer `VERSION` dans `sw.js`.
 
 ## Limites connues
 
-- Les données vivent dans le stockage de l'app sur l'iPad. Si l'app est supprimée de l'écran d'accueil, ses fichiers le sont aussi : faites des sauvegardes (menu « Sauvegarde complète »).
+- Il n'y a pas de modification simultanée à plusieurs : si le même PDF est annoté sur deux appareils avant synchronisation, ce sont les dernières annotations envoyées qui sont gardées.
+- Les fichiers déposés directement dans le dossier Drive « PDFipad » depuis le site Google Drive ne sont pas visibles par l'application (autorisation `drive.file`). Il faut les importer depuis l'application.
 - Les polices des textes exportés sont les polices standard PDF : Helvetica, Times et Courier. Les caractères hors alphabet latin sont remplacés.
 - Les annotations sont intégrées (« aplaties ») dans le PDF exporté, sauf les notes, qui restent de vrais commentaires.
 - Les fichiers PowerPoint ne sont pas prévisualisés. La conversion Word ou Excel vers PDF ne garde que le texte et les tableaux.

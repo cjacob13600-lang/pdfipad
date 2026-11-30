@@ -783,7 +783,7 @@ class Editor {
     try {
       if (this.st.mainBlob === this.item.id) {
         const orig = await S.getBlob(this.item.id);
-        await S.db.put('blobs', { id: 'orig:' + this.item.id, blob: orig });
+        await S.putBlob('orig:' + this.item.id, orig);
         this.st.mainBlob = 'orig:' + this.item.id;
       }
       const bytes = await exportDoc(this.st, bytesGetter(this.st), { onProgress: (i, n) => b && b.set(`Enregistrement… page ${i}/${n}`) });
@@ -2256,7 +2256,7 @@ class Editor {
         if (type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
           const key = 'x' + M.uid();
           const bid = 'ext:' + M.uid();
-          await S.db.put('blobs', { id: bid, blob: f });
+          await S.putBlob(bid, f);
           this.st.extDocs[key] = bid;
           const d = this.pdfDocs[key] = await openPdf(f);
           for (let i = 0; i < d.numPages; i++) {

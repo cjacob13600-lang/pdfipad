@@ -45,6 +45,7 @@ app.innerHTML = `
       <button class="icon-btn" id="btnSort" title="Trier">${icon('sort')}</button>
       <span id="layoutSeg"></span>
     </div>
+    <div id="syncBanner"></div>
     <div class="content" id="content"></div>
     <div id="selbarHost"></div>
   </section>`;
@@ -76,8 +77,71 @@ async function renderSidebar() {
     <button class="sb-item" data-act="backup">${icon('download')}<span>Sauvegarde complète</span></button>
     <button class="sb-item" data-act="settings">${icon('settings')}<span>Réglages</span></button>`;
   const est = await S.storageEstimate();
-  $('#sbFoot').innerHTML = est ? `Stockage utilisé : ${S.formatSize(est.usage)} / ${S.formatSize(est.quota)}<div class="bar"><i style="width:${Math.min(100, est.usage / est.quota * 100).toFixed(1)}%"></i></div>` : '';
+  $('#sbFoot').innerHTML = est ? `Sur cet appareil : ${S.formatSize(est.usage)}<div class="bar"><i style="width:${Math.min(100, est.usage / est.quota * 100).toFixed(1)}%"></i></div>` : '';
+  renderAccount();
 }
+
+// ---------- Compte Google et synchronisation ----------
+const ACCT = window.PDFIPAD_ACCOUNT || {};
+let syncStatus = { state: 'idle', msg: '' };
+function renderAccount() {
+  let el = $('#sbAcct');
+  if (!el) {
+    el = h(`<div class="sb-acct" id="sbAcct" role="button" tabindex="0"></div>`);
+    $('#sidebar').insertBefore(el, $('#sbFoot'));
+    el.onclick = () => accountMenu(el);
+  }
+  const initial = (ACCT.name || ACCT.email || '?').trim()[0].toUpperCase();
+  const st = syncStatus;
+  const when = st.state === 'ok' && st.last ? 'À jour · ' + new Date(st.last).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : (st.progress || st.msg || '');
+  el.innerHTML = `<div class="av">${esc(initial)}</div><div class="who"><b>${esc(ACCT.name || ACCT.email || '')}</b><span><i class="sync-dot ${st.state}"></i>${esc(when)}</span></div>`;
+  const banner = $('#syncBanner');
+  if (st.state === 'auth') {
+    banner.innerHTML = `<div class="sync-banner">${icon('refresh', 18)}<span>Synchronisation en pause : reconnectez-vous à Google.</span><span class="spacer"></span><button class="btn small primary" id="btnReco">Se reconnecter</button></div>`;
+    $('#btnReco').onclick = reconnect;
+  } else if (st.state === 'error') {
+    banner.innerHTML = `<div class="sync-banner"><span>Erreur de synchronisation : ${esc(st.msg)}</span><span class="spacer"></span><button class="btn small" id="btnRetry">Réessayer</button></div>`;
+    $('#btnRetry').onclick = () => import('./sync.js').then(Y => Y.syncNow());
+  } else banner.innerHTML = '';
+}
+async function reconnect() {
+  const A = await import('./auth.js');
+  try {
+    await A.signIn();
+    const D = await import('./drive.js');
+    const u = await D.about();
+    if (u.permissionId !== ACCT.key) {
+      await A.signOut();
+      toast(`Ce n’est pas le bon compte. Reconnectez-vous avec ${ACCT.email}.`, 5000);
+      return;
+    }
+    (await import('./sync.js')).syncNow();
+  } catch (e) { toast(e.message, 4000); }
+}
+async function accountMenu(anchor) {
+  const Y = await import('./sync.js');
+  const A = await import('./auth.js');
+  menu(anchor, [
+    { html: `<div style="padding:4px 2px;font-size:13px;color:var(--fg2)">${esc(ACCT.email || '')}<br>Fichiers dans Google Drive › ${esc('PDFipad')}</div>` },
+    A.isSignedIn() ? { label: 'Synchroniser maintenant', icon: 'refresh', onClick: () => Y.syncNow() } : { label: 'Se reconnecter à Google', icon: 'refresh', onClick: reconnect },
+    { label: 'Se déconnecter de cet appareil', icon: 'logout', danger: true, onClick: signOutDevice },
+  ]);
+}
+async function signOutDevice() {
+  const Y = await import('./sync.js');
+  const pending = await Y.pendingCount();
+  const msg = (pending ? `Attention : ${pending} modification${pending > 1 ? 's' : ''} n’${pending > 1 ? 'ont' : 'a'} pas encore été envoyée${pending > 1 ? 's' : ''} vers Google Drive et ${pending > 1 ? 'seront perdues' : 'sera perdue'}. ` : '')
+    + 'Vos documents seront effacés de cet appareil (ils restent dans votre Google Drive). Se déconnecter ?';
+  if (!(await confirmDlg(msg, { title: 'Se déconnecter', ok: 'Se déconnecter', danger: true }))) return;
+  const A = await import('./auth.js');
+  await A.signOut();
+  await S.deleteDatabase();
+  A.forgetAccount();
+  try { localStorage.clear(); sessionStorage.clear(); } catch { }
+  location.reload();
+}
+import('./sync.js').then(Y => Y.onStatus(debounce((st) => { syncStatus = { ...st }; renderAccount(); }, 150)));
+window.addEventListener('pdfipad:settings', async () => { applyTheme((await S.getSetting('prefs', {})).theme); });
 function isActive(key) {
   if (key === 'recents' || key === 'favorites' || key === 'trash') return state.view === key;
   if (key.startsWith('tag:')) return state.view === 'tag' && state.tag === key.slice(4);
@@ -234,7 +298,7 @@ function renderItems() {
 function tile(item) {
   const el = h(`<div class="ftile ${state.selected.has(item.id) ? 'sel' : ''}" data-id="${item.id}" draggable="${state.view === 'folder'}">
     <span class="selmark">${icon('check', 16)}</span>
-    <div class="fthumb">${bigIcon(item)}${item.kind === 'file' ? typeBadge(S.kindOf(item)) : ''}</div>
+    <div class="fthumb">${bigIcon(item)}${item.kind === 'file' ? typeBadge(S.kindOf(item)) : ''}${item.nb ? `<span class="cloud-badge" title="Pas encore téléchargé sur cet appareil">${icon('cloudDl', 14)}</span>` : ''}</div>
     <div class="fname">${esc(item.name)}</div>
     <div class="fmeta">${metaLine(item)}</div>
     <button class="fmore" aria-label="Actions">${icon('more', 18)}</button></div>`);
@@ -258,7 +322,7 @@ async function loadThumbs(items) {
     if (!['pdf', 'image', 'video'].includes(k)) continue;
     let url = await S.getThumb(item.id);
     if (!url) {
-      const blob = await S.getBlob(item.id);
+      const blob = await S.getLocalBlob(item.id);
       if (!blob) continue;
       if (k === 'pdf') url = await pdfThumb(blob);
       else {
@@ -333,8 +397,14 @@ content.addEventListener('drop', async (e) => {
 export async function openItem(item) {
   if (item.trashed) { itemMenu(item); return; }
   if (item.kind === 'folder') { navigate({ view: 'folder', folderId: item.id }); return; }
-  await S.updateItem(item.id, { opened: Date.now() });
   const k = S.kindOf(item);
+  if (!(await S.getLocalBlob(item.id))) {
+    const b = busy('Téléchargement depuis Google Drive…');
+    let blob = null;
+    try { blob = await S.getBlob(item.id); } finally { b.close(); }
+    if (!blob) { toast(navigator.onLine ? 'Fichier indisponible : reconnectez-vous à Google pour le télécharger.' : 'Ce fichier n’est pas encore sur cet appareil. Connectez-vous à Internet pour l’ouvrir.', 5000); return; }
+  }
+  await S.updateItem(item.id, { opened: Date.now() });
   try {
     if (k === 'pdf') { const m = await import('./pdf/editor.js'); await m.openEditor(item); }
     else if (k === 'zip') {
@@ -658,10 +728,13 @@ const tools = {
       <label>Dessin au doigt</label><select class="field" id="sf"><option value="auto">Auto (doigt désactivé si Apple Pencil détecté)</option><option value="on">Toujours autorisé</option><option value="off">Apple Pencil uniquement</option></select>
       <label>Sensibilité à la pression</label><select class="field" id="sp"><option value="on">Activée</option><option value="off">Désactivée</option></select>
       <label>Unité de mesure</label><select class="field" id="su"><option value="m">mètres</option><option value="cm">centimètres</option><option value="mm">millimètres</option></select>
-      </div><p class="dlg-text" style="margin-top:14px">Les fichiers sont stockés localement sur cet iPad, dans le stockage de l’application. Pensez à faire des sauvegardes régulières.</p>`);
+      <label>Hors ligne</label><select class="field" id="sd"><option value="1">Télécharger tous mes fichiers sur cet appareil</option><option value="0">Télécharger seulement les fichiers ouverts</option></select>
+      </div><p class="dlg-text" style="margin-top:14px">Vos fichiers sont enregistrés dans votre Google Drive (dossier « PDFipad ») et synchronisés entre vos appareils. Une copie est gardée sur cet appareil pour travailler sans connexion.</p>`);
     $('#st', body).value = prefs.theme || ''; $('#sf', body).value = prefs.finger || 'auto'; $('#sp', body).value = prefs.pressure || 'on'; $('#su', body).value = prefs.unit || 'm';
+    $('#sd', body).value = (await S.kvGet('sync:prefetch', true)) ? '1' : '0';
     const ok = await modal({ title: 'Réglages', body, actions: [{ label: 'Annuler', value: false }, { label: 'Enregistrer', primary: true, value: true }] });
     if (!ok) return;
+    await S.kvSet('sync:prefetch', $('#sd', body).value === '1');
     const np = { ...prefs, author: $('#sa', body).value.trim(), theme: $('#st', body).value, finger: $('#sf', body).value, pressure: $('#sp', body).value, unit: $('#su', body).value };
     await S.setSetting('prefs', np);
     applyTheme(np.theme);
@@ -677,11 +750,6 @@ document.addEventListener('gesturestart', e => e.preventDefault());
   const prefs = await S.getSetting('prefs', {});
   applyTheme(prefs.theme);
   await S.requestPersistence();
-  if (!(await S.getSetting('welcomed', false))) {
-    await S.createFolder(S.ROOT, 'Documents');
-    await S.createFolder(S.ROOT, 'Plans');
-    await S.setSetting('welcomed', true);
-  }
   await refresh();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('Service worker', e));

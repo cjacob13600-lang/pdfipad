@@ -1,0 +1,387 @@
+// Synchronisation avec le Google Drive de l'utilisateur connecté.
+//  - Dossier visible « PDFipad » dans Mon Drive : vrais dossiers et fichiers, avec leurs noms.
+//  - Dossier caché de l'application (appDataFolder) : annotations modifiables, PDF d'origine, réglages partagés.
+// Règles : l'appareil garde une copie locale (travail hors ligne) ; les modifications locales sont envoyées,
+// puis celles des autres appareils sont récupérées. Si un même fichier a été modifié des deux côtés,
+// la version de l'appareil est gardée en copie « (conflit) ».
+import * as S from './store.js';
+import * as D from './drive.js';
+import { CONFIG } from './config.js';
+import { isSignedIn, onAuthChange } from './auth.js';
+
+const listeners = new Set();
+export const status = { state: 'idle', msg: '', last: null, pending: 0, progress: '' };
+export function onStatus(fn) { listeners.add(fn); fn(status); return () => listeners.delete(fn); }
+function setStatus(patch) { Object.assign(status, patch); for (const fn of listeners) try { fn(status); } catch { } }
+
+const raw = {
+  put: (it) => S.db.put('items', it),
+};
+
+// ---------- Propriétés Drive <-> élément local ----------
+function toProps(it) {
+  return {
+    iid: it.id, pid: it.parentId || S.ROOT, kind: it.kind,
+    fav: it.favorite ? '1' : '0', tr: it.trashed ? '1' : '0', ta: it.trashedAt ? String(it.trashedAt) : '',
+    tags: (it.tags || []).join(','), cr: String(it.created || ''), mo: String(it.modified || ''), op: String(it.opened || ''),
+  };
+}
+function fromRemote(r, local) {
+  const p = r.appProperties || {};
+  const kind = p.kind || (r.mimeType === D.FOLDER ? 'folder' : 'file');
+  const it = {
+    ...(local || {}),
+    id: p.iid, parentId: p.pid || S.ROOT, kind, name: r.name,
+    created: +p.cr || Date.parse(r.createdTime), modified: +p.mo || Date.parse(r.modifiedTime),
+    favorite: p.fav === '1', tags: p.tags ? p.tags.split(',').filter(Boolean) : [], trashed: p.tr === '1',
+    driveId: r.id, rv: r.version, md5: r.md5Checksum, dpar: (r.parents || [])[0],
+  };
+  if (+p.op) it.opened = Math.max(+p.op, local?.opened || 0);
+  if (+p.ta) it.trashedAt = +p.ta; else delete it.trashedAt;
+  if (kind === 'file') { it.mime = r.mimeType && r.mimeType !== 'application/octet-stream' ? r.mimeType : S.mimeFor(r.name); it.size = +r.size || 0; }
+  return it;
+}
+
+// ---------- Téléchargement à la demande ----------
+async function fetchBlob(id) {
+  if (!isSignedIn()) return null;
+  let driveId;
+  if (/^(orig|ext):/.test(id)) driveId = (await S.kvGet('sync:blobs', {}))[id];
+  else { const it = await S.getItem(id); driveId = it?.driveId; }
+  if (!driveId) return null;
+  const blob = await D.download(driveId);
+  await S.db.put('blobs', { id, blob });
+  if (!/^(orig|ext):/.test(id)) {
+    const it = await S.getItem(id);
+    if (it && it.nb) { delete it.nb; await raw.put(it); }
+  }
+  return blob;
+}
+async function fetchDocState(id) {
+  if (!isSignedIn()) return undefined;
+  const it = await S.getItem(id);
+  if (!it?.stId) return undefined;
+  const blob = await D.download(it.stId);
+  const st = JSON.parse(await blob.text());
+  st.id = id;
+  await S.db.put('docs', st);
+  return st;
+}
+const inflight = new Map();
+function once(key, fn) {
+  if (!inflight.has(key)) inflight.set(key, fn().finally(() => inflight.delete(key)));
+  return inflight.get(key);
+}
+S.setRemote({
+  blob: (id) => once('b:' + id, () => fetchBlob(id).catch(e => { console.warn(e); return null; })),
+  docState: (id) => once('s:' + id, () => fetchDocState(id).catch(e => { console.warn(e); return undefined; })),
+});
+
+// ---------- Dossier racine ----------
+async function ensureRoot(mine) {
+  const roots = (mine || []).filter(f => f.appProperties?.pdfipad === 'root' && f.mimeType === D.FOLDER)
+    .sort((a, b) => Date.parse(a.createdTime) - Date.parse(b.createdTime));
+  if (roots.length) { await S.kvSet('sync:root', roots[0].id); return roots[0].id; }
+  const f = await D.createFolder(CONFIG.driveFolderName, undefined, { pdfipad: 'root' });
+  await S.kvSet('sync:root', f.id);
+  return f.id;
+}
+
+function depthMap(items) {
+  const byId = new Map(items.map(i => [i.id, i]));
+  const memo = new Map();
+  const depth = (it, guard = 0) => {
+    if (memo.has(it.id)) return memo.get(it.id);
+    const p = byId.get(it.parentId);
+    const d = (!p || guard > 64) ? 0 : depth(p, guard + 1) + 1;
+    memo.set(it.id, d);
+    return d;
+  };
+  for (const it of items) depth(it);
+  return memo;
+}
+
+// ---------- Réception ----------
+async function pull(mine, app) {
+  const items = await S.allItems();
+  const local = new Map(items.map(i => [i.id, i]));
+  // Les fichiers supprimés sur cet appareil mais pas encore côté Drive ne doivent pas réapparaître
+  const tomb = new Set((await S.kvGet('sync:del', [])).map(d => d.id));
+  const remoteMain = mine.filter(f => f.appProperties?.iid && !tomb.has(f.id));
+  app = app.filter(f => !tomb.has(f.id));
+  const seen = new Set();
+  let changed = false;
+
+  for (const r of remoteMain) {
+    const iid = r.appProperties.iid;
+    if (seen.has(iid)) continue; // doublon éventuel : on garde le premier
+    seen.add(iid);
+    const l = local.get(iid);
+    if (!l) {
+      const it = fromRemote(r, null);
+      if (it.kind === 'file') it.nb = true;
+      await raw.put(it); local.set(iid, it); changed = true;
+      continue;
+    }
+    if (l.driveId && l.driveId !== r.id) continue;
+    if (r.version === l.rv) continue;
+    const blobChanged = l.kind === 'file' && r.md5Checksum && r.md5Checksum !== l.md5;
+    if (l.dBlob && blobChanged) {
+      // Conflit : les deux côtés ont modifié le contenu. On garde la version locale en copie.
+      const blob = await S.getLocalBlob(iid);
+      if (blob) {
+        const e = S.extOf(l.name), base = e ? l.name.slice(0, -(e.length + 1)) : l.name;
+        await S.addFile(l.parentId, blob, `${base} (conflit)${e ? '.' + e : ''}`, { silent: true });
+      }
+    }
+    if ((l.dm || l.dBlob) && !blobChanged) {
+      // Modifications locales en attente : elles seront envoyées et l'emportent ; on note seulement la version distante
+      l.rv = r.version; l.driveId = r.id; l.dpar = (r.parents || [])[0];
+      await raw.put(l); continue;
+    }
+    const it = fromRemote(r, l);
+    delete it.dm; delete it.dBlob;
+    if (blobChanged) {
+      await S.db.del('blobs', iid); await S.db.del('thumbs', iid);
+      it.nb = true;
+    }
+    await raw.put(it); local.set(iid, it); changed = true;
+  }
+
+  // Supprimés ailleurs (ou mis à la corbeille de Drive)
+  for (const l of items) {
+    if (!l.driveId || seen.has(l.id)) continue;
+    if (l.dm || l.dBlob || l.dState) { delete l.driveId; delete l.rv; delete l.dpar; delete l.stId; l.dm = true; if (l.kind === 'file') l.dBlob = true; await raw.put(l); continue; }
+    await S.db.del('items', l.id); await S.db.del('blobs', l.id); await S.db.del('thumbs', l.id); await S.db.del('docs', l.id);
+    local.delete(l.id); changed = true;
+  }
+
+  // Données cachées : annotations, blobs annexes, réglages
+  const blobMap = {};
+  const states = new Map();
+  let settingsFile = null;
+  for (const f of app) {
+    const p = f.appProperties || {};
+    if (p.role === 'state' && p.of) states.set(p.of, f);
+    else if (p.role === 'blob' && p.bid) blobMap[p.bid] = f.id;
+    else if (p.role === 'settings') settingsFile = f;
+  }
+  // blobs locaux pas encore envoyés : on garde leur trace
+  const prevMap = await S.kvGet('sync:blobs', {});
+  for (const id of await S.kvGet('sync:upBlobs', [])) if (prevMap[id] && !blobMap[id]) blobMap[id] = prevMap[id];
+  await S.kvSet('sync:blobs', blobMap);
+
+  for (const l of local.values()) {
+    const f = states.get(l.id);
+    if (f) {
+      if (f.version === l.stRv && l.stId === f.id) continue;
+      l.stId = f.id;
+      if (!l.dState) { l.stRv = f.version; await S.db.del('docs', l.id); changed = true; }
+      await raw.put(l);
+    } else if (l.stId && !l.dState) {
+      delete l.stId; delete l.stRv; await raw.put(l);
+      await S.db.del('docs', l.id); changed = true;
+    }
+  }
+
+  if (settingsFile && settingsFile.version !== await S.kvGet('sync:setRv')) {
+    const remoteSet = JSON.parse(await (await D.download(settingsFile.id)).text());
+    const ts = await S.kvGet('sync:setTs', {});
+    for (const [k, v] of Object.entries(remoteSet)) {
+      if (!S.SYNCED_SETTINGS.has(k)) continue;
+      if (!ts[k] || v.ts > ts[k]) { await S.kvSet(k, v.v); ts[k] = v.ts; changed = true; }
+    }
+    await S.kvSet('sync:setTs', ts);
+    await S.kvSet('sync:setRv', settingsFile.version);
+    await S.kvSet('sync:setId', settingsFile.id);
+    if (changed) window.dispatchEvent(new CustomEvent('pdfipad:settings'));
+  } else if (settingsFile) await S.kvSet('sync:setId', settingsFile.id);
+
+  return { changed, appFiles: app, remoteMain };
+}
+
+// ---------- Envoi ----------
+async function push(rootId, ctx) {
+  let sent = 0;
+  // 1. Suppressions définitives
+  const dels = await S.kvGet('sync:del', []);
+  for (const d of [...dels]) {
+    setStatus({ progress: 'Suppression…' });
+    if (d.app) await D.remove(d.id); else await D.trashFile(d.id);
+    dels.shift(); await S.kvSet('sync:del', dels); sent++;
+  }
+
+  // 2. Dossiers et fichiers (parents d'abord)
+  let items = await S.allItems();
+  const depth = depthMap(items);
+  const todo = items.filter(i => !i.driveId || i.dm || i.dBlob).sort((a, b) => depth.get(a.id) - depth.get(b.id));
+  setStatus({ pending: todo.length });
+  for (const [n, it0] of todo.entries()) {
+    const it = await S.getItem(it0.id); // relu : peut avoir changé pendant la synchro
+    if (!it) continue;
+    const parent = it.parentId === S.ROOT ? null : await S.getItem(it.parentId);
+    const parentDrive = parent ? parent.driveId : rootId;
+    if (!parentDrive) continue; // parent pas encore créé : au prochain passage
+    setStatus({ progress: `Envoi ${n + 1}/${todo.length} : ${it.name}` });
+    const meta = { name: it.name, appProperties: toProps(it) };
+    const moveOpts = it.driveId && it.dpar && it.dpar !== parentDrive ? { addParents: parentDrive, removeParents: it.dpar } : {};
+    let r;
+    if (it.kind === 'folder') {
+      r = it.driveId ? await D.patch(it.driveId, meta, moveOpts) : await D.createFolder(it.name, [parentDrive], meta.appProperties);
+    } else {
+      const blob = (!it.driveId || it.dBlob) ? await S.getLocalBlob(it.id) : null;
+      if (!it.driveId) {
+        if (!blob) continue;
+        r = await D.upload({ meta: { ...meta, parents: [parentDrive], mimeType: it.mime }, blob: blob.type ? blob : new Blob([blob], { type: it.mime }) });
+      } else if (blob) {
+        r = await D.upload({ id: it.driveId, meta, blob: blob.type ? blob : new Blob([blob], { type: it.mime }), ...moveOpts });
+      } else {
+        r = await D.patch(it.driveId, meta, moveOpts);
+      }
+    }
+    const cur = await S.getItem(it.id) || it;
+    cur.driveId = r.id; cur.rv = r.version; cur.md5 = r.md5Checksum || cur.md5; cur.dpar = (r.parents || [])[0] || parentDrive;
+    if (cur.ver === it.ver) { delete cur.dm; delete cur.dBlob; }
+    await raw.put(cur); sent++;
+  }
+
+  // 3. Annotations (état d'édition)
+  items = await S.allItems();
+  for (const it of items.filter(i => i.dState && i.driveId)) {
+    const doc = await S.db.get('docs', it.id);
+    if (!doc) { delete it.dState; await raw.put(it); continue; }
+    setStatus({ progress: 'Annotations : ' + it.name });
+    const blob = new Blob([JSON.stringify(doc)], { type: 'application/json' });
+    const meta = { name: `annotations-${it.id}.json`, appProperties: { role: 'state', of: it.id } };
+    const r = it.stId ? await D.upload({ id: it.stId, meta, blob }).catch(e => { if (e.status === 404) return null; throw e; }) : null;
+    const res = r || await D.upload({ meta: { ...meta, parents: ['appDataFolder'] }, blob });
+    const cur = await S.getItem(it.id);
+    if (!cur) continue;
+    cur.stId = res.id; cur.stRv = res.version;
+    if (cur.sver === it.sver) delete cur.dState;
+    await raw.put(cur); sent++;
+  }
+
+  // 4. PDF d'origine et PDF insérés
+  const up = await S.kvGet('sync:upBlobs', []);
+  const map = await S.kvGet('sync:blobs', {});
+  for (const bid of [...up]) {
+    const blob = await S.getLocalBlob(bid);
+    if (blob && !map[bid]) {
+      setStatus({ progress: 'Données d’édition…' });
+      const r = await D.upload({ meta: { name: 'blob-' + bid.replace(/[^\w-]/g, '_'), parents: ['appDataFolder'], appProperties: { role: 'blob', bid } }, blob: blob.type ? blob : new Blob([blob], { type: 'application/pdf' }) });
+      map[bid] = r.id; await S.kvSet('sync:blobs', map); sent++;
+    }
+    const cur = await S.kvGet('sync:upBlobs', []);
+    cur.splice(cur.indexOf(bid), 1); await S.kvSet('sync:upBlobs', cur);
+  }
+
+  // 5. Réglages partagés (tampons, signatures, styles…)
+  if (await S.kvGet('sync:setDirty', false)) {
+    const ts = await S.kvGet('sync:setTs', {});
+    const out = {};
+    for (const k of S.SYNCED_SETTINGS) { const v = await S.kvGet(k); if (v !== undefined) out[k] = { v, ts: ts[k] || 0 }; }
+    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+    const id = await S.kvGet('sync:setId');
+    const meta = { name: 'reglages.json', appProperties: { role: 'settings' } };
+    const r = id ? await D.upload({ id, meta, blob }).catch(e => { if (e.status === 404) return null; throw e; }) : null;
+    const res = r || await D.upload({ meta: { ...meta, parents: ['appDataFolder'] }, blob });
+    await S.kvSet('sync:setId', res.id); await S.kvSet('sync:setRv', res.version);
+    await S.kvSet('sync:setDirty', false); sent++;
+  }
+
+  // 6. Ménage : données cachées dont le fichier n'existe plus nulle part
+  const liveIds = new Set((await S.allItems()).map(i => i.id));
+  for (const f of ctx.appFiles) {
+    const p = f.appProperties || {};
+    if (p.role === 'state' && !liveIds.has(p.of) && !ctx.remoteMain.some(r => r.appProperties.iid === p.of)) await D.remove(f.id);
+  }
+  return sent;
+}
+
+// ---------- Préchargement pour le travail hors ligne ----------
+async function prefetch() {
+  if (!(await S.kvGet('sync:prefetch', true))) return;
+  const items = (await S.allItems()).filter(i => i.kind === 'file' && i.nb && !i.trashed && i.driveId);
+  // Une erreur sur un fichier (supprimé entre-temps, etc.) n'arrête pas les autres ; seule la perte de connexion arrête tout.
+  const tryIt = async (fn) => { try { await fn(); } catch (e) { if (e.auth || e.offline) throw e; console.warn('Préchargement', e); } };
+  for (const [n, it] of items.entries()) {
+    if (!isSignedIn()) return;
+    setStatus({ progress: `Téléchargement ${n + 1}/${items.length} : ${it.name}` });
+    await tryIt(async () => { await fetchBlob(it.id); S.notify({ type: 'update', item: it }); });
+  }
+  for (const it of (await S.allItems()).filter(i => i.stId && !i.trashed)) {
+    if (!(await S.db.get('docs', it.id))) {
+      await tryIt(async () => {
+        const st = await fetchDocState(it.id);
+        for (const bid of [st?.mainBlob, ...Object.values(st?.extDocs || {})]) {
+          if (bid && bid !== it.id && !(await S.getLocalBlob(bid))) await tryIt(() => fetchBlob(bid));
+        }
+      });
+    }
+  }
+}
+
+// ---------- Orchestration ----------
+let running = null, again = false;
+export function syncNow() {
+  if (running) { again = true; return running; }
+  running = (async () => {
+    do {
+      again = false;
+      await runOnce();
+    } while (again);
+  })().finally(() => { running = null; });
+  return running;
+}
+
+async function runOnce() {
+  if (!isSignedIn()) { setStatus({ state: 'auth', msg: 'Connexion nécessaire pour synchroniser', progress: '' }); return; }
+  if (!navigator.onLine) { setStatus({ state: 'offline', msg: 'Hors ligne : les modifications seront envoyées plus tard', progress: '' }); return; }
+  setStatus({ state: 'syncing', msg: 'Synchronisation…', progress: '' });
+  try {
+    const [mine, app] = await Promise.all([D.listAll('drive'), D.listAll('appDataFolder')]);
+    const rootId = await ensureRoot(mine);
+    const ctx = await pull(mine, app);
+    if (ctx.changed) S.notify({ type: 'sync' });
+    const sent = await push(rootId, ctx);
+    if (sent) S.notify({ type: 'sync' });
+    await firstRunFolders();
+    await prefetch();
+    setStatus({ state: 'ok', msg: 'À jour', last: Date.now(), progress: '', pending: 0 });
+  } catch (e) {
+    console.warn('Synchro', e);
+    if (e.auth) setStatus({ state: 'auth', msg: 'Reconnectez-vous pour synchroniser', progress: '' });
+    else if (e.offline) setStatus({ state: 'offline', msg: 'Hors ligne : les modifications seront envoyées plus tard', progress: '' });
+    else setStatus({ state: 'error', msg: e.message, progress: '' });
+  }
+}
+
+// Dossiers de départ, créés une seule fois par compte (pas par appareil)
+async function firstRunFolders() {
+  if (await S.kvGet('welcomed', false)) return;
+  if (!(await S.allItems()).length) {
+    await S.createFolder(S.ROOT, 'Documents');
+    await S.createFolder(S.ROOT, 'Plans');
+  }
+  await S.kvSet('welcomed', true);
+}
+
+export async function pendingCount() {
+  const items = await S.allItems();
+  return items.filter(i => !i.driveId || i.dm || i.dBlob || i.dState).length
+    + (await S.kvGet('sync:del', [])).length + (await S.kvGet('sync:upBlobs', [])).length
+    + ((await S.kvGet('sync:setDirty', false)) ? 1 : 0);
+}
+
+let timer = null;
+const soon = () => { clearTimeout(timer); timer = setTimeout(syncNow, 3000); };
+export function start() {
+  S.onDirty(soon);
+  onAuthChange((ok) => { if (ok) syncNow(); else setStatus({ state: 'auth', msg: 'Reconnectez-vous pour synchroniser' }); });
+  window.addEventListener('online', () => syncNow());
+  window.addEventListener('offline', () => setStatus({ state: 'offline', msg: 'Hors ligne : les modifications seront envoyées plus tard' }));
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+  setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, 60_000);
+  syncNow();
+}

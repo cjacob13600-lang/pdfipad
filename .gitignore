@@ -1,2 +1,4 @@
 captures/
 *.bak
+tests/
+test-sync.html

@@ -61,8 +61,8 @@ export function modal(opts) {
   });
 }
 
-export function confirmDlg(message, { title = 'Confirmer', ok = 'OK', danger = false } = {}) {
-  return modal({ title, body: `<p class="dlg-text">${esc(message)}</p>`, actions: [{ label: 'Annuler', value: false }, { label: ok, primary: !danger, danger, value: true }] }).then(v => !!v);
+export function confirmDlg(message, { title = 'Confirmer', ok = 'OK', cancel = 'Annuler', danger = false } = {}) {
+  return modal({ title, body: `<p class="dlg-text">${esc(message)}</p>`, actions: [{ label: cancel, value: false }, { label: ok, primary: !danger, danger, value: true }] }).then(v => !!v);
 }
 
 export function promptDlg(title, value = '', { ok = 'OK', placeholder = '', selectBase = true, type = 'text' } = {}) {

@@ -1,18 +1,19 @@
-// Stockage local : IndexedDB.
+// Stockage local : IndexedDB, une base par compte Google (les documents de deux personnes ne se mélangent jamais).
 //  items  : métadonnées fichiers/dossiers { id, parentId, kind, name, mime, size, created, modified, opened, favorite, tags[], trashed, trashedAt }
+//           + suivi de synchronisation { driveId, rv, md5, dpar, stId, stRv, dm, dBlob, dState, ver, nb }
 //  blobs  : contenu binaire { id, blob }
 //  thumbs : miniatures { id, url }
 //  docs   : état d'édition PDF (annotations, pages, calques) { id, ... }
-//  kv     : réglages et bibliothèques { key, value }
+//  kv     : réglages, bibliothèques et état de synchronisation { key, value }
 
-const DB_NAME = 'pdfipad';
+const LEGACY_DB = 'pdfipad';
 const DB_VERSION = 1;
+let DB_NAME = LEGACY_DB;
 let dbp = null;
 
-function open() {
-  if (dbp) return dbp;
-  dbp = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+function openDb(name) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(name, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) {
@@ -25,7 +26,24 @@ function open() {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
+}
+function open() {
+  if (!dbp) dbp = openDb(DB_NAME);
   return dbp;
+}
+
+// Choisit la base du compte connecté (à appeler avant tout accès)
+export function useAccount(key) {
+  DB_NAME = 'pdfipad-u-' + key;
+  dbp = null;
+}
+export function deleteDatabase(name = DB_NAME) {
+  return new Promise(async (resolve) => {
+    try { if (name === DB_NAME && dbp) (await dbp).close(); } catch { }
+    if (name === DB_NAME) dbp = null;
+    const r = indexedDB.deleteDatabase(name);
+    r.onsuccess = r.onerror = r.onblocked = () => resolve();
+  });
 }
 
 function wrap(req) {
@@ -51,15 +69,43 @@ export const db = {
   put: (store, v) => tx(store, 'readwrite', s => wrap(s.put(v))),
   del: (store, id) => tx(store, 'readwrite', s => wrap(s.delete(id))),
   all: (store) => tx(store, 'readonly', s => wrap(s.getAll())),
+  keys: (store) => tx(store, 'readonly', s => wrap(s.getAllKeys())),
   byParent: (pid) => tx('items', 'readonly', s => wrap(s.index('parentId').getAll(pid))),
 };
 
-// ---------- Réglages ----------
-export async function getSetting(key, def) {
-  const r = await db.get('kv', key);
-  return r ? r.value : def;
+// ---------- Suivi des modifications (pour la synchronisation) ----------
+let dirtyHook = null;
+export function onDirty(fn) { dirtyHook = fn; }
+const kick = () => { try { dirtyHook && dirtyHook(); } catch { } };
+function mark(item, { meta = true, blob = false } = {}) {
+  if (meta) item.dm = true;
+  if (blob) item.dBlob = true;
+  item.ver = (item.ver || 0) + 1;
 }
-export async function setSetting(key, value) { await db.put('kv', { key, value }); }
+export async function kvGet(key, def) { const r = await db.get('kv', key); return r ? r.value : def; }
+export async function kvSet(key, value) { await db.put('kv', { key, value }); }
+async function addTombstone(id, app) {
+  if (!id) return;
+  const list = await kvGet('sync:del', []);
+  list.push({ id, app: !!app });
+  await kvSet('sync:del', list);
+}
+
+// Réglages partagés entre appareils (les autres restent propres à l'appareil)
+export const SYNCED_SETTINGS = new Set(['stamps', 'signatures', 'presets', 'snippets', 'toolStyles', 'favTools', 'prefs', 'bookmarks']);
+
+// ---------- Réglages ----------
+export async function getSetting(key, def) { return kvGet(key, def); }
+export async function setSetting(key, value) {
+  await kvSet(key, value);
+  if (SYNCED_SETTINGS.has(key)) {
+    const ts = await kvGet('sync:setTs', {});
+    ts[key] = Date.now();
+    await kvSet('sync:setTs', ts);
+    await kvSet('sync:setDirty', true);
+    kick();
+  }
+}
 
 // ---------- Événements ----------
 const listeners = new Set();
@@ -117,8 +163,9 @@ export async function uniqueName(pid, name, exceptId) {
 export async function createFolder(pid, name = 'Nouveau dossier') {
   const now = Date.now();
   const item = { id: uid(), parentId: pid, kind: 'folder', name: await uniqueName(pid, name), created: now, modified: now, tags: [], favorite: false, trashed: false };
+  mark(item);
   await db.put('items', item);
-  notify({ type: 'create', item });
+  notify({ type: 'create', item }); kick();
   return item;
 }
 
@@ -131,13 +178,30 @@ export async function addFile(pid, blob, name, opts = {}) {
     tags: [], favorite: false, trashed: false,
   };
   if (!item.mime || item.mime === 'application/octet-stream') item.mime = mimeFor(name);
+  mark(item, { blob: true });
   await db.put('blobs', { id: item.id, blob });
   await db.put('items', item);
   if (!opts.silent) notify({ type: 'create', item });
+  kick();
   return item;
 }
 
-export async function getBlob(id) { const r = await db.get('blobs', id); return r ? r.blob : null; }
+// Le contenu est chargé depuis Google Drive s'il n'est pas encore sur l'appareil
+let remote = null;
+export function setRemote(r) { remote = r; }
+export async function getLocalBlob(id) { const r = await db.get('blobs', id); return r ? r.blob : null; }
+export async function getBlob(id) {
+  const local = await getLocalBlob(id);
+  if (local || !remote) return local;
+  return remote.blob(id);
+}
+// Blobs annexes de l'éditeur (PDF d'origine, PDF insérés) : envoyés vers le Drive à la prochaine synchronisation
+export async function putBlob(id, blob) {
+  await db.put('blobs', { id, blob });
+  const up = await kvGet('sync:upBlobs', []);
+  if (!up.includes(id)) { up.push(id); await kvSet('sync:upBlobs', up); }
+  kick();
+}
 export async function getFile(id) {
   const [item, blob] = await Promise.all([getItem(id), getBlob(id)]);
   if (!item || !blob) return null;
@@ -147,18 +211,21 @@ export async function getFile(id) {
 export async function replaceBlob(id, blob) {
   const item = await getItem(id);
   item.size = blob.size; item.modified = Date.now();
+  delete item.nb;
+  mark(item, { blob: true });
   await db.put('blobs', { id, blob });
   await db.put('items', item);
   await db.del('thumbs', id);
-  notify({ type: 'update', item });
+  notify({ type: 'update', item }); kick();
   return item;
 }
 
 export async function updateItem(id, patch) {
   const item = await getItem(id);
   Object.assign(item, patch);
+  mark(item);
   await db.put('items', item);
-  notify({ type: 'update', item });
+  notify({ type: 'update', item }); kick();
   return item;
 }
 
@@ -169,8 +236,9 @@ export async function rename(id, name) {
   item.name = await uniqueName(item.parentId, name, id);
   item.modified = Date.now();
   if (item.kind === 'file') item.mime = mimeFor(item.name, item.mime);
+  mark(item);
   await db.put('items', item);
-  notify({ type: 'update', item });
+  notify({ type: 'update', item }); kick();
   return item;
 }
 
@@ -190,9 +258,10 @@ export async function move(ids, targetId) {
     if (item.parentId === targetId) continue;
     item.parentId = targetId;
     item.name = await uniqueName(targetId, item.name, id);
+    mark(item);
     await db.put('items', item);
   }
-  notify({ type: 'move' });
+  notify({ type: 'move' }); kick();
 }
 
 export async function copy(ids, targetId) {
@@ -209,23 +278,24 @@ async function copyOne(id, targetId) {
     return f;
   }
   const blob = await getBlob(id);
+  if (!blob) throw new Error(`« ${item.name} » n’est pas disponible sur cet appareil`);
   const n = await addFile(targetId, blob, item.name, { silent: true });
-  const doc = await db.get('docs', id);
+  const doc = await getDocState(id);
   if (doc) {
     // l'état d'édition référence ses propres blobs (PDF d'origine, PDF insérés) : on les duplique
     const nd = { ...structuredClone(doc), id: n.id };
     if (doc.mainBlob && doc.mainBlob !== id) {
       const b = await getBlob(doc.mainBlob);
       nd.mainBlob = 'orig:' + n.id;
-      if (b) await db.put('blobs', { id: nd.mainBlob, blob: b });
+      if (b) await putBlob(nd.mainBlob, b);
     } else nd.mainBlob = n.id;
     nd.extDocs = {};
     for (const [k, bid] of Object.entries(doc.extDocs || {})) {
       const b = await getBlob(bid);
       nd.extDocs[k] = 'ext:' + uid();
-      if (b) await db.put('blobs', { id: nd.extDocs[k], blob: b });
+      if (b) await putBlob(nd.extDocs[k], b);
     }
-    await db.put('docs', nd);
+    await setDocState(nd);
   }
   return n;
 }
@@ -235,9 +305,10 @@ export async function trash(ids) {
   for (const id of ids) {
     const item = await getItem(id);
     item.trashed = true; item.trashedAt = now;
+    mark(item);
     await db.put('items', item);
   }
-  notify({ type: 'trash' });
+  notify({ type: 'trash' }); kick();
 }
 export async function restore(ids) {
   for (const id of ids) {
@@ -246,23 +317,30 @@ export async function restore(ids) {
     const parent = item.parentId === ROOT ? { trashed: false } : await getItem(item.parentId);
     if (!parent || parent.trashed) item.parentId = ROOT;
     item.name = await uniqueName(item.parentId, item.name, id);
+    mark(item);
     await db.put('items', item);
   }
-  notify({ type: 'restore' });
+  notify({ type: 'restore' }); kick();
 }
+// Suppression définitive : sur Google Drive, les fichiers partent dans la corbeille de Drive (récupérables 30 jours)
 export async function purge(ids) {
+  const blobMap = await kvGet('sync:blobs', {});
   for (const id of ids) {
     const item = await getItem(id);
     if (!item) continue;
     if (item.kind === 'folder') await purge((await db.byParent(id)).map(i => i.id));
     const doc = await db.get('docs', id);
+    const extra = [];
     if (doc) {
-      if (doc.mainBlob && doc.mainBlob !== id) await db.del('blobs', doc.mainBlob);
-      for (const bid of Object.values(doc.extDocs || {})) await db.del('blobs', bid);
+      if (doc.mainBlob && doc.mainBlob !== id) extra.push(doc.mainBlob);
+      extra.push(...Object.values(doc.extDocs || {}));
     }
+    if (item.driveId) await addTombstone(item.driveId, false);
+    if (item.stId) await addTombstone(item.stId, true);
+    for (const bid of extra) { await db.del('blobs', bid); if (blobMap[bid]) await addTombstone(blobMap[bid], true); }
     await db.del('items', id); await db.del('blobs', id); await db.del('thumbs', id); await db.del('docs', id);
   }
-  notify({ type: 'purge' });
+  notify({ type: 'purge' }); kick();
 }
 export async function listTrash() { return (await db.all('items')).filter(i => i.trashed); }
 
@@ -289,8 +367,89 @@ export async function setThumb(id, url) { await db.put('thumbs', { id, url }); }
 export async function clearThumb(id) { await db.del('thumbs', id); }
 
 // ---------- État d'édition des PDF ----------
-export async function getDocState(id) { return db.get('docs', id); }
-export async function setDocState(state) { await db.put('docs', state); }
+export async function getDocState(id) {
+  const local = await db.get('docs', id);
+  if (local || !remote) return local;
+  return remote.docState(id);
+}
+export async function setDocState(state) {
+  await db.put('docs', state);
+  const item = await db.get('items', state.id);
+  if (item) {
+    item.dState = true;
+    item.sver = (item.sver || 0) + 1;
+    await db.put('items', item);
+    kick();
+  }
+}
+
+// ---------- Données d'un ancien stockage (avant la connexion Google) ----------
+// Nombre de fichiers (hors dossiers) de l'ancien stockage ; s'il n'y en a aucun, l'ancien stockage est simplement effacé
+export async function legacyFileCount() {
+  try {
+    if (indexedDB.databases) {
+      const list = await indexedDB.databases();
+      if (!list.some(d => d.name === LEGACY_DB)) return 0;
+    }
+    const ldb = await openDb(LEGACY_DB);
+    const items = await new Promise((res) => {
+      try { const r = ldb.transaction('items').objectStore('items').getAll(); r.onsuccess = () => res(r.result); r.onerror = () => res([]); }
+      catch { res([]); }
+    });
+    ldb.close();
+    const n = items.filter(i => i.kind === 'file' && !i.trashed).length;
+    if (!n) await deleteDatabase(LEGACY_DB);
+    return n;
+  } catch { return 0; }
+}
+export function dropLegacy() { return deleteDatabase(LEGACY_DB); }
+// Copie l'ancien stockage dans la base du compte, tout étant marqué « à envoyer ».
+// Les dossiers de même nom au même endroit sont fusionnés (ex. « Documents », « Plans »).
+export async function importLegacy() {
+  const ldb = await openDb(LEGACY_DB);
+  const read = (store) => new Promise((res, rej) => { const r = ldb.transaction(store).objectStore(store).getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const [items, blobs, docs, kv] = await Promise.all(['items', 'blobs', 'docs', 'kv'].map(read));
+  ldb.close();
+  const existing = new Set((await allItems()).map(i => i.id));
+  const legacyById = new Map(items.map(i => [i.id, i]));
+  const depthOf = (it, g = 0) => { const p = legacyById.get(it.parentId); return !p || g > 64 ? 0 : depthOf(p, g + 1) + 1; };
+  items.sort((a, b) => depthOf(a) - depthOf(b));
+  const remap = new Map(); // ancien id de dossier -> id retenu
+  const imported = new Set();
+  for (const it of items) {
+    if (existing.has(it.id)) continue;
+    it.parentId = remap.get(it.parentId) || it.parentId;
+    if (it.kind === 'folder' && !it.trashed) {
+      const twin = (await db.byParent(it.parentId)).find(s => s.kind === 'folder' && !s.trashed && s.name.toLowerCase() === it.name.toLowerCase());
+      if (twin) { remap.set(it.id, twin.id); continue; }
+    }
+    delete it.driveId; delete it.nb;
+    mark(it, { blob: it.kind === 'file' });
+    await db.put('items', it);
+    imported.add(it.id);
+  }
+  for (const b of blobs) {
+    const extra = /^(orig|ext):/.test(b.id);
+    if (!extra && !imported.has(b.id)) continue;
+    await db.put('blobs', b);
+    if (extra) {
+      const up = await kvGet('sync:upBlobs', []);
+      if (!up.includes(b.id)) { up.push(b.id); await kvSet('sync:upBlobs', up); }
+    }
+  }
+  for (const d of docs) {
+    if (!imported.has(d.id)) continue;
+    await db.put('docs', d);
+    const it = await db.get('items', d.id);
+    if (it) { it.dState = true; await db.put('items', it); }
+  }
+  for (const r of kv) {
+    if (r.key.startsWith('sync:') || r.key === 'welcomed') continue;
+    if ((await db.get('kv', r.key)) == null) await setSetting(r.key, r.value);
+  }
+  await deleteDatabase(LEGACY_DB);
+  notify({ type: 'import' }); kick();
+}
 
 // ---------- Utilitaires ----------
 export function formatSize(n) {
