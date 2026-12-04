@@ -335,7 +335,8 @@ export async function purge(ids) {
       if (doc.mainBlob && doc.mainBlob !== id) extra.push(doc.mainBlob);
       extra.push(...Object.values(doc.extDocs || {}));
     }
-    if (item.driveId) await addTombstone(item.driveId, false);
+    // un fichier lié (ouvert depuis Google Drive) est seulement retiré de PDFipad : l'original reste intact dans le Drive
+    if (item.driveId && !item.ext) await addTombstone(item.driveId, false);
     if (item.stId) await addTombstone(item.stId, true);
     for (const bid of extra) { await db.del('blobs', bid); if (blobMap[bid]) await addTombstone(blobMap[bid], true); }
     await db.del('items', id); await db.del('blobs', id); await db.del('thumbs', id); await db.del('docs', id);

@@ -31,6 +31,10 @@ function loadToken() {
 loadToken();
 
 export function isSignedIn() { return !!token && token.exp > Date.now() + 60_000; }
+export function hasScope(s) { return isSignedIn() && (token.scope || '').split(/\s+/).includes(s); }
+// Autorisations supplémentaires déjà demandées par l'utilisateur (ex. accès à tout le Drive) : redemandées à chaque reconnexion
+const EXTRA_KEY = 'pdfipad-extra-scopes';
+const extraScopes = () => { try { return JSON.parse(localStorage.getItem(EXTRA_KEY) || '[]'); } catch { return []; } };
 export function accessToken() { return isSignedIn() ? token.access : null; }
 export function expire() { token = null; try { sessionStorage.removeItem(TOKEN_KEY); } catch { } emit(); }
 
@@ -68,7 +72,7 @@ export function consumeRedirect() {
   return true;
 }
 
-function authUrl({ hint, select } = {}) {
+function authUrl({ hint, select, extra = [] } = {}) {
   const state = crypto.getRandomValues(new Uint32Array(4)).join('-');
   sessionStorage.setItem(STATE_KEY, state);
   localStorage.setItem(STATE_KEY, state); // relais possible entre contextes sur iPad
@@ -76,7 +80,7 @@ function authUrl({ hint, select } = {}) {
     client_id: CONFIG.googleClientId,
     redirect_uri: redirectUri(),
     response_type: 'token',
-    scope: CONFIG.scopes.join(' '),
+    scope: [...new Set([...CONFIG.scopes, ...extraScopes(), ...extra])].join(' '),
     include_granted_scopes: 'true',
     state,
   });
@@ -86,10 +90,11 @@ function authUrl({ hint, select } = {}) {
 }
 
 // Connexion : fenêtre surgissante, sinon redirection de la page entière. Doit être appelée depuis un geste (toucher, clic).
-export function signIn({ select = false } = {}) {
+export function signIn({ select = false, extra = [] } = {}) {
   if (!configured()) return Promise.reject(new Error('Connexion Google non configurée (js/config.js).'));
+  if (extra.length) localStorage.setItem(EXTRA_KEY, JSON.stringify([...new Set([...extraScopes(), ...extra])]));
   const acct = knownAccount();
-  const url = authUrl({ hint: acct?.email, select: select || !acct });
+  const url = authUrl({ hint: acct?.email, select: select || !acct || extra.length > 0, extra });
   const w = 480, hgt = 640;
   const pop = window.open(url, 'pdfipad-oauth', `width=${w},height=${hgt},left=${(screen.width - w) / 2},top=${(screen.height - hgt) / 2}`);
   if (!pop) { location.assign(url); return new Promise(() => { }); }

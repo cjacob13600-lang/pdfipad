@@ -20,7 +20,12 @@ const state = {
   selecting: false,
   selected: new Set(),
   items: [],
+  gpath: [],               // connexion Google Drive : chemin parcouru [{ name, place }]
+  gstate: '',              // '' | 'need' (autorisation à donner) | 'error'
+  gerror: '',
 };
+let G = null; // module gdrive.js, chargé à la demande
+const gdrive = async () => (G ||= await import('./gdrive.js'));
 
 // ---------- Squelette ----------
 const app = $('#app');
@@ -65,6 +70,8 @@ async function renderSidebar() {
     ${it('favorites', icon('star'), 'Favoris', count(i => i.favorite))}
     ${dl ? it('folder:' + dl.id, icon('download'), 'Téléchargements') : ''}
     ${it('trash', icon('trash'), 'Corbeille', all.filter(i => i.trashed).length)}
+    <div class="sb-section">Connexions</div>
+    <button class="sb-item ${state.view === 'gdrive' ? 'on' : ''}" data-nav="gdrive"><span class="gd-logo">${GD_LOGO}</span><span class="sb-two"><b>Google Drive</b><small>${esc(ACCT.email || '')}</small></span></button>
     <div class="sb-section">Outils</div>
     <button class="sb-item" data-act="browser">${icon('globe')}<span>Navigateur</span></button>
     <button class="sb-item" data-act="scan">${icon('scan')}<span>Scanner un document</span></button>
@@ -83,6 +90,8 @@ async function renderSidebar() {
 
 // ---------- Compte Google et synchronisation ----------
 const ACCT = window.PDFIPAD_ACCOUNT || {};
+const GD_LOGO = '<svg viewBox="0 0 87.3 78" width="20" height="18" aria-hidden="true"><path d="m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8h-27.5c0 1.55.4 3.1 1.2 4.5z" fill="#0066da"/><path d="m43.65 25-13.75-23.8c-1.35.8-2.5 1.9-3.3 3.3l-25.4 44a9.06 9.06 0 0 0 -1.2 4.5h27.5z" fill="#00ac47"/><path d="m73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5h-27.502l5.852 11.5z" fill="#ea4335"/><path d="m43.65 25 13.75-23.8c-1.35-.8-2.9-1.2-4.5-1.2h-18.5c-1.6 0-3.15.45-4.5 1.2z" fill="#00832d"/><path d="m59.8 53h-32.3l-13.75 23.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2z" fill="#2684fc"/><path d="m73.4 26.5-12.7-22c-.8-1.4-1.95-2.5-3.3-3.3l-13.75 23.8 16.15 28h27.45c0-1.55-.4-3.1-1.2-4.5z" fill="#ffba00"/></svg>';
+window.addEventListener('pdfipad:notice', (e) => toast(e.detail, 6000));
 let syncStatus = { state: 'idle', msg: '' };
 function renderAccount() {
   let el = $('#sbAcct');
@@ -154,6 +163,7 @@ $('#sbScroll').addEventListener('click', (e) => {
     const [k, v] = b.dataset.nav.split(':');
     if (k === 'folder') navigate({ view: 'folder', folderId: v === 'root' ? S.ROOT : v });
     else if (k === 'tag') navigate({ view: 'tag', tag: b.dataset.nav.slice(4) });
+    else if (k === 'gdrive') navigate({ view: 'gdrive', gpath: [] });
     else navigate({ view: k });
     if (window.innerWidth < 900) $('#sidebar').classList.add('collapsed');
   } else if (b.dataset.act) tools[b.dataset.act]();
@@ -169,6 +179,7 @@ function navigate(patch) {
   refresh();
 }
 $('#btnBack').onclick = async () => {
+  if (state.view === 'gdrive') { if (state.gpath.length) navigate({ gpath: state.gpath.slice(0, -1) }); return; }
   if (state.view === 'folder' && state.folderId !== S.ROOT) {
     const it = await S.getItem(state.folderId);
     navigate({ folderId: it.parentId || S.ROOT });
@@ -188,7 +199,9 @@ $('#btnSort').onclick = (e) => {
 
 $('#btnSelect').onclick = () => { state.selecting = !state.selecting; state.selected.clear(); renderItems(); };
 
+const gdUploadable = () => state.view === 'gdrive' && state.gpath.length > 0 && state.gpath.at(-1).place.type !== 'shared' && !state.query && !state.gstate;
 $('#btnAdd').onclick = (e) => {
+  if (state.view === 'gdrive') { if (gdUploadable()) uploadToDrive(); return; }
   menu(e.currentTarget, [
     { label: 'Importer depuis Fichiers', icon: 'upload', onClick: () => importFromDevice('') },
     { label: 'Importer des photos', icon: 'image', onClick: () => importFromDevice('image/*,video/*') },
@@ -207,6 +220,7 @@ $('#btnAdd').onclick = (e) => {
 async function currentFolderTarget() { return state.view === 'folder' ? state.folderId : S.ROOT; }
 
 async function loadItems() {
+  if (state.view === 'gdrive') return loadDrive();
   const all = await S.allItems();
   let items;
   if (state.query) {
@@ -219,10 +233,25 @@ async function loadItems() {
   else if (state.view === 'trash') items = all.filter(i => i.trashed && !all.some(p => p.id === i.parentId && p.trashed));
   state.items = items;
 }
+// Connexion Google Drive : contenu du dossier parcouru
+async function loadDrive() {
+  const g = await gdrive();
+  state.items = []; state.gstate = ''; state.gerror = '';
+  if (!g.hasAccess()) { state.gstate = 'need'; return; }
+  const b = setTimeout(() => { content.innerHTML = `<div class="empty">${icon('cloudDl')}<h3>Chargement…</h3></div>`; }, 250);
+  try {
+    if (state.query) state.items = await g.search(state.query);
+    else if (!state.gpath.length) state.items = await g.places();
+    else state.items = await g.list(state.gpath.at(-1).place);
+  } catch (e) {
+    state.gstate = 'error';
+    state.gerror = e.auth ? 'La connexion Google a expiré.' : e.offline ? 'Pas de connexion Internet.' : e.message;
+  } finally { clearTimeout(b); }
+}
 const norm = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
 function sortItems(items) {
-  if (state.view === 'recents' && !state.query) return items;
+  if ((state.view === 'recents' || (state.view === 'gdrive' && !state.gpath.length)) && !state.query) return items;
   const { by, dir } = state.sort;
   return [...items].sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
@@ -245,8 +274,19 @@ async function renderHeader() {
   const crumbs = $('#crumbs');
   crumbs.innerHTML = '';
   let title = '';
-  $('#btnBack').style.visibility = state.view === 'folder' && state.folderId !== S.ROOT && !state.query ? 'visible' : 'hidden';
+  $('#btnBack').style.visibility = (state.view === 'folder' && state.folderId !== S.ROOT && !state.query) || (state.view === 'gdrive' && state.gpath.length && !state.query) ? 'visible' : 'hidden';
+  $('#btnSelect').style.display = state.view === 'gdrive' ? 'none' : '';
+  $('#search').placeholder = state.view === 'gdrive' ? 'Rechercher dans Google Drive' : 'Rechercher dans tous les fichiers';
   if (state.query) title = `Résultats pour « ${state.query} »`;
+  else if (state.view === 'gdrive') {
+    title = state.gpath.length ? state.gpath.at(-1).name : 'Google Drive';
+    const trail = [{ name: 'Google Drive', i: 0 }, ...state.gpath.slice(0, -1).map((p, i) => ({ name: p.name, i: i + 1 }))];
+    if (state.gpath.length) trail.forEach(p => {
+      const b = h(`<button>${esc(p.name)}</button>`);
+      b.onclick = () => navigate({ gpath: state.gpath.slice(0, p.i) });
+      crumbs.append(b, h(`<span>${icon('chevronRight', 14)}</span>`));
+    });
+  }
   else if (state.view === 'folder') {
     const path = await S.pathOf(state.folderId);
     title = path[path.length - 1].name;
@@ -257,7 +297,8 @@ async function renderHeader() {
     });
   } else title = { recents: 'Récents', favorites: 'Favoris', trash: 'Corbeille', tag: (TAGS.find(t => t.c === state.tag) || {}).n }[state.view];
   $('#title').textContent = title;
-  $('#btnAdd').style.display = state.view === 'trash' ? 'none' : '';
+  $('#btnAdd').style.display = state.view === 'trash' || (state.view === 'gdrive' && !gdUploadable()) ? 'none' : '';
+  $('#btnAdd').title = state.view === 'gdrive' ? 'Envoyer dans ce dossier Google Drive' : 'Ajouter';
 }
 
 // ---------- Rendu des éléments ----------
@@ -266,6 +307,12 @@ function bigIcon(item) {
   const k = S.kindOf(item);
   if (k === 'folder') return `<div class="big-ic folder">${icon('folder')}</div>`;
   return `<div class="big-ic doc">${icon({ pdf: 'pdf', image: 'image', video: 'video', audio: 'audio', text: 'text', word: 'word', excel: 'excel', zip: 'zip' }[k] || 'file')}</div>`;
+}
+// Pastille Google Drive : fichier ouvert depuis le Drive (lié), ou déjà annoté dans PDFipad
+function linkBadge(item) {
+  if (item.ext) return `<span class="gd-badge" title="${item.ro ? 'Fichier Google Drive en lecture seule' : 'Enregistré dans le fichier Google Drive d’origine'}">${GD_LOGO}</span>`;
+  if (item.remote && item.linkedId) return `<span class="gd-badge annotated" title="Déjà ouvert dans PDFipad">${icon('pen', 12)}</span>`;
+  return '';
 }
 function metaLine(item) {
   const tags = (item.tags || []).map(c => `<span class="tag-dot" style="--c:${c}"></span>`).join('');
@@ -281,6 +328,22 @@ function renderItems() {
   $('#btnSelect').textContent = state.selecting ? 'OK' : 'Sélectionner';
   renderSelbar();
   renderFab();
+  if (state.view === 'gdrive' && state.gstate === 'need') {
+    content.innerHTML = `<div class="empty gd-need"><span class="gd-big">${GD_LOGO}</span><h3>Accéder à votre Google Drive</h3>
+      <div>Pour parcourir vos dossiers Google Drive et annoter vos plans comme dans « Documents », PDFipad a besoin de l’accès à votre Drive.
+      Les fichiers ne circulent qu’entre cet appareil et Google : rien n’est envoyé ailleurs.</div>
+      <button class="btn primary" id="gdAllow">Autoriser l’accès</button></div>`;
+    $('#gdAllow').onclick = async () => {
+      try { await (await gdrive()).requestAccess(); refresh(); }
+      catch (e) { toast(e.message, 5000); }
+    };
+    return;
+  }
+  if (state.view === 'gdrive' && state.gstate === 'error') {
+    content.innerHTML = `<div class="empty">${icon('cloudDl')}<h3>Google Drive indisponible</h3><div>${esc(state.gerror)}</div><button class="btn primary" id="gdRetry">Réessayer</button></div>`;
+    $('#gdRetry').onclick = async () => { const A = await import('./auth.js'); if (!A.isSignedIn()) { try { await A.signIn(); } catch (e) { toast(e.message); return; } } refresh(); };
+    return;
+  }
   if (!items.length) {
     const msg = state.view === 'trash' ? ['trash', 'La corbeille est vide', 'Les éléments supprimés apparaissent ici.']
       : state.query ? ['search', 'Aucun résultat', 'Essayez un autre nom.']
@@ -298,7 +361,7 @@ function renderItems() {
 function tile(item) {
   const el = h(`<div class="ftile ${state.selected.has(item.id) ? 'sel' : ''}" data-id="${item.id}" draggable="${state.view === 'folder'}">
     <span class="selmark">${icon('check', 16)}</span>
-    <div class="fthumb">${bigIcon(item)}${item.kind === 'file' ? typeBadge(S.kindOf(item)) : ''}${item.nb ? `<span class="cloud-badge" title="Pas encore téléchargé sur cet appareil">${icon('cloudDl', 14)}</span>` : ''}</div>
+    <div class="fthumb">${bigIcon(item)}${item.kind === 'file' ? typeBadge(S.kindOf(item)) : ''}${item.nb ? `<span class="cloud-badge" title="Pas encore téléchargé sur cet appareil">${icon('cloudDl', 14)}</span>` : ''}${linkBadge(item)}</div>
     <div class="fname">${esc(item.name)}</div>
     <div class="fmeta">${metaLine(item)}</div>
     <button class="fmore" aria-label="Actions">${icon('more', 18)}</button></div>`);
@@ -309,7 +372,7 @@ function row(item) {
   const el = h(`<div class="frow ${state.selected.has(item.id) ? 'sel' : ''}" data-id="${item.id}" draggable="${state.view === 'folder'}">
     <span class="selmark">${icon('check', 16)}</span>
     <div class="ficon ${item.kind === 'folder' ? 'folder' : ''}">${icon(item.kind === 'folder' ? 'folder' : ({ pdf: 'pdf', image: 'image', video: 'video', audio: 'audio', text: 'text', word: 'word', excel: 'excel', zip: 'zip' }[S.kindOf(item)] || 'file'))}</div>
-    <div class="finfo"><div class="fname">${esc(item.name)}</div><div class="fmeta">${metaLine(item)}</div></div>
+    <div class="finfo"><div class="fname">${esc(item.name)}</div><div class="fmeta">${metaLine(item)}</div></div>${linkBadge(item)}
     <button class="icon-btn fmore" aria-label="Actions" style="position:static">${icon('more', 18)}</button></div>`);
   bindItem(el, item);
   return el;
@@ -320,15 +383,17 @@ async function loadThumbs(items) {
     if (item.kind !== 'file') continue;
     const k = S.kindOf(item);
     if (!['pdf', 'image', 'video'].includes(k)) continue;
-    let url = await S.getThumb(item.id);
+    const lid = item.remote ? (item.linkedId || item.iid) : item.id; // fichier Drive : miniature seulement s'il est déjà sur l'appareil
+    if (!lid) continue;
+    let url = await S.getThumb(lid);
     if (!url) {
-      const blob = await S.getLocalBlob(item.id);
+      const blob = await S.getLocalBlob(lid);
       if (!blob) continue;
       if (k === 'pdf') url = await pdfThumb(blob);
       else {
         try { const v = await import('./viewers.js'); url = await v.makeMediaThumb(blob, k); } catch { url = null; }
       }
-      if (url) await S.setThumb(item.id, url);
+      if (url) await S.setThumb(lid, url);
     }
     if (!url) continue;
     const el = content.querySelector(`[data-id="${item.id}"]`);
@@ -371,7 +436,7 @@ function bindItem(el, item) {
     e.dataTransfer.setData('application/x-pdfipad', JSON.stringify(ids));
     e.dataTransfer.effectAllowed = 'move';
   });
-  if (item.kind === 'folder') {
+  if (item.kind === 'folder' && !item.remote) {
     el.addEventListener('dragover', (e) => { e.preventDefault(); el.classList.add('drop-target'); });
     el.addEventListener('dragleave', () => el.classList.remove('drop-target'));
     el.addEventListener('drop', async (e) => {
@@ -395,6 +460,19 @@ content.addEventListener('drop', async (e) => {
 
 // ---------- Ouverture ----------
 export async function openItem(item) {
+  if (item.remote) {
+    if (item.kind === 'folder') {
+      const place = item.place || { type: 'folder', id: item.gid };
+      navigate({ gpath: state.query ? [{ name: item.name, place }] : [...state.gpath, { name: item.name, place }] });
+      return;
+    }
+    const b = busy('Téléchargement depuis Google Drive…');
+    let local;
+    try { local = await (await gdrive()).open(item); }
+    catch (e) { toast('Téléchargement impossible : ' + e.message, 5000); return; }
+    finally { b.close(); }
+    return openItem(local);
+  }
   if (item.trashed) { itemMenu(item); return; }
   if (item.kind === 'folder') { navigate({ view: 'folder', folderId: item.id }); return; }
   const k = S.kindOf(item);
@@ -421,6 +499,13 @@ export async function openItem(item) {
 
 // ---------- Menu d'un élément ----------
 async function itemMenu(item, anchor) {
+  if (item.remote) {
+    menu(anchor, [
+      { label: 'Ouvrir', icon: 'external', onClick: () => openItem(item) },
+      item.kind === 'file' && { label: 'Importer une copie dans Mes fichiers', icon: 'download', onClick: () => importDriveCopy(item) },
+    ], { title: item.name });
+    return;
+  }
   if (item.trashed) {
     menu(anchor, [
       { label: 'Restaurer', icon: 'refresh', onClick: async () => { await S.restore([item.id]); toast('Restauré'); } },
@@ -496,10 +581,40 @@ function renderFab() {
     }
     return;
   }
+  if (gdUploadable()) {
+    const fab = h(`<button class="fab" aria-label="Envoyer dans ce dossier Google Drive">${icon('upload')}</button>`);
+    fab.onclick = () => uploadToDrive();
+    $('#main').append(fab);
+    return;
+  }
   if (state.selecting || state.view !== 'folder') return;
   const fab = h(`<button class="fab" aria-label="Importer">${icon('plus')}</button>`);
   fab.onclick = (e) => $('#btnAdd').onclick({ currentTarget: fab });
   $('#main').append(fab);
+}
+
+// ---------- Google Drive : copie locale, envoi ----------
+async function importDriveCopy(item) {
+  const b = busy('Téléchargement depuis Google Drive…');
+  try {
+    const D = await import('./drive.js');
+    const blob = item.gdoc ? await D.exportPdf(item.gid) : await D.download(item.gid);
+    const it = await S.addFile(S.ROOT, new File([blob], item.name, { type: item.mime }), item.name);
+    toast(`« ${it.name} » copié dans Mes fichiers`);
+  } catch (e) { toast('Copie impossible : ' + e.message, 5000); }
+  finally { b.close(); }
+}
+async function uploadToDrive() {
+  const files = await pickDeviceFiles({});
+  if (!files || !files.length) return;
+  const place = state.gpath.at(-1).place;
+  const b = busy('Envoi vers Google Drive…');
+  try {
+    await (await gdrive()).uploadTo(place, files, (i, n, name) => b.set(`Envoi ${i}/${n} : ${name}`));
+    toast(files.length > 1 ? `${files.length} fichiers envoyés` : 'Fichier envoyé');
+  } catch (e) { toast('Envoi impossible : ' + e.message, 5000); }
+  finally { b.close(); }
+  refresh();
 }
 
 // ---------- Actions ----------

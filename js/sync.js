@@ -17,6 +17,43 @@ function setStatus(patch) { Object.assign(status, patch); for (const fn of liste
 const raw = {
   put: (it) => S.db.put('items', it),
 };
+const notice = (msg) => window.dispatchEvent(new CustomEvent('pdfipad:notice', { detail: msg }));
+
+// ---------- Fichiers ouverts depuis Google Drive : suivre les changements de l'original ----------
+let lastLinkedCheck = 0;
+async function checkLinked(force) {
+  if (!force && Date.now() - lastLinkedCheck < 180_000) return false;
+  lastLinkedCheck = Date.now();
+  let changed = false;
+  for (const l of (await S.allItems()).filter(i => i.ext && i.driveId)) {
+    let r;
+    try { r = await D.get(l.driveId, 'id,name,md5Checksum,version,trashed,capabilities(canEdit)'); }
+    catch (e) { if (e.auth || e.offline) throw e; r = e.status === 404 ? null : undefined; }
+    if (r === undefined || (r && r.version === l.rv)) continue;
+    if (!r || r.trashed) {
+      // supprimé de Drive : le fichier reste dans PDFipad, mais n'est plus lié
+      if (!l.ro) { l.ro = true; await raw.put(l); changed = true; notice(`« ${l.name} » a été supprimé de Google Drive : la copie de PDFipad est conservée en lecture seule.`); }
+      continue;
+    }
+    l.ro = r.capabilities?.canEdit === false;
+    if (r.md5Checksum && r.md5Checksum !== l.md5) {
+      if (l.dBlob) {
+        const blob = await S.getLocalBlob(l.id);
+        if (blob) { const e = S.extOf(l.name), base = e ? l.name.slice(0, -(e.length + 1)) : l.name; await S.addFile(S.ROOT, blob, `${base} (conflit)${e ? '.' + e : ''}`, { silent: true }); }
+        notice(`« ${l.name} » a été modifié dans Google Drive pendant que vous l’annotiez : votre version est gardée en copie « (conflit) » dans Mes fichiers.`);
+      }
+      // Le contenu a changé ailleurs (nouvel indice…) : il devient la nouvelle base, les annotations modifiables précédentes sont retirées
+      await S.db.del('blobs', l.id); await S.db.del('thumbs', l.id); await S.db.del('docs', l.id);
+      const tomb = await S.kvGet('sync:del', []);
+      if (l.stId) { tomb.push({ id: l.stId, app: true }); delete l.stId; delete l.stRv; }
+      await S.kvSet('sync:del', tomb);
+      delete l.dBlob; delete l.dState; l.nb = true;
+    }
+    l.rv = r.version; l.md5 = r.md5Checksum; l.size = l.size; l.name = l.dm ? l.name : r.name; l.gname = r.name;
+    await raw.put(l); changed = true;
+  }
+  return changed;
+}
 
 // ---------- Propriétés Drive <-> élément local ----------
 function toProps(it) {
@@ -150,7 +187,7 @@ async function pull(mine, app) {
 
   // Supprimés ailleurs (ou mis à la corbeille de Drive)
   for (const l of items) {
-    if (!l.driveId || seen.has(l.id)) continue;
+    if (!l.driveId || seen.has(l.id) || l.ext) continue;
     if (l.dm || l.dBlob || l.dState) { delete l.driveId; delete l.rv; delete l.dpar; delete l.stId; l.dm = true; if (l.kind === 'file') l.dBlob = true; await raw.put(l); continue; }
     await S.db.del('items', l.id); await S.db.del('blobs', l.id); await S.db.del('thumbs', l.id); await S.db.del('docs', l.id);
     local.delete(l.id); changed = true;
@@ -170,6 +207,11 @@ async function pull(mine, app) {
   const prevMap = await S.kvGet('sync:blobs', {});
   for (const id of await S.kvGet('sync:upBlobs', [])) if (prevMap[id] && !blobMap[id]) blobMap[id] = prevMap[id];
   await S.kvSet('sync:blobs', blobMap);
+
+  // annotations connues, y compris celles de fichiers Drive pas encore ouverts sur cet appareil
+  const stateMap = {};
+  for (const [of, f] of states) stateMap[of] = { id: f.id, v: f.version };
+  await S.kvSet('sync:stateMap', stateMap);
 
   for (const l of local.values()) {
     const f = states.get(l.id);
@@ -214,7 +256,7 @@ async function push(rootId, ctx) {
   // 2. Dossiers et fichiers (parents d'abord)
   let items = await S.allItems();
   const depth = depthMap(items);
-  const todo = items.filter(i => !i.driveId || i.dm || i.dBlob).sort((a, b) => depth.get(a.id) - depth.get(b.id));
+  const todo = items.filter(i => !i.ext && (!i.driveId || i.dm || i.dBlob)).sort((a, b) => depth.get(a.id) - depth.get(b.id));
   setStatus({ pending: todo.length });
   for (const [n, it0] of todo.entries()) {
     const it = await S.getItem(it0.id); // relu : peut avoir changé pendant la synchro
@@ -245,9 +287,34 @@ async function push(rootId, ctx) {
     await raw.put(cur); sent++;
   }
 
+  // 2 bis. Fichiers ouverts depuis Google Drive : le PDF annoté remplace le contenu du fichier d'origine
+  for (const it0 of (await S.allItems()).filter(i => i.ext && (i.dBlob || i.dm))) {
+    const it = await S.getItem(it0.id);
+    if (!it) continue;
+    if (!it.driveId || it.ro) { delete it.dm; delete it.dBlob; await raw.put(it); continue; }
+    setStatus({ progress: 'Enregistrement dans Google Drive : ' + it.name });
+    try {
+      const blob = it.dBlob ? await S.getLocalBlob(it.id) : null;
+      if (!blob && it.name === it.gname) { const cur = await S.getItem(it.id); if (cur.ver === it.ver) delete cur.dm; await raw.put(cur); continue; }
+      const r = blob ? await D.upload({ id: it.driveId, meta: { name: it.name }, blob: blob.type ? blob : new Blob([blob], { type: it.mime }) })
+        : await D.patch(it.driveId, { name: it.name });
+      const cur = await S.getItem(it.id) || it;
+      cur.rv = r.version; cur.md5 = r.md5Checksum || cur.md5; cur.gname = r.name || it.name;
+      if (cur.ver === it.ver) { delete cur.dm; delete cur.dBlob; }
+      await raw.put(cur); sent++;
+    } catch (e) {
+      if (e.status !== 403 && e.status !== 404) throw e;
+      // lecture seule ou fichier supprimé : les annotations restent dans PDFipad
+      const cur = await S.getItem(it.id) || it;
+      cur.ro = true; delete cur.dm; delete cur.dBlob; await raw.put(cur);
+      S.notify({ type: 'update', item: cur });
+      notice(`« ${it.name} » est en lecture seule dans Google Drive : les annotations restent dans PDFipad. Utilisez « Dupliquer » pour en garder une copie modifiable.`);
+    }
+  }
+
   // 3. Annotations (état d'édition)
   items = await S.allItems();
-  for (const it of items.filter(i => i.dState && i.driveId)) {
+  for (const it of items.filter(i => i.dState && (i.driveId || i.ext))) {
     const doc = await S.db.get('docs', it.id);
     if (!doc) { delete it.dState; await raw.put(it); continue; }
     setStatus({ progress: 'Annotations : ' + it.name });
@@ -323,8 +390,9 @@ async function prefetch() {
 }
 
 // ---------- Orchestration ----------
-let running = null, again = false;
-export function syncNow() {
+let running = null, again = false, forceLinked = false;
+export function syncNow({ full = false } = {}) {
+  if (full) forceLinked = true;
   if (running) { again = true; return running; }
   running = (async () => {
     do {
@@ -343,6 +411,8 @@ async function runOnce() {
     const [mine, app] = await Promise.all([D.listAll('drive'), D.listAll('appDataFolder')]);
     const rootId = await ensureRoot(mine);
     const ctx = await pull(mine, app);
+    if (await checkLinked(forceLinked)) ctx.changed = true;
+    forceLinked = false;
     if (ctx.changed) S.notify({ type: 'sync' });
     const sent = await push(rootId, ctx);
     if (sent) S.notify({ type: 'sync' });

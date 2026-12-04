@@ -1,10 +1,10 @@
 // Service worker : fonctionnement hors ligne.
 // Changer VERSION à chaque mise à jour déployée pour forcer le renouvellement du cache.
-const VERSION = 'pdfipad-v4';
+const VERSION = 'pdfipad-v5';
 const FILES = [
   './', 'index.html', 'oauth.html', 'manifest.webmanifest',
   'css/app.css', 'css/editor.css', 'css/viewers.css',
-  'js/boot.js', 'js/config.js', 'js/auth.js', 'js/oauth-callback.js', 'js/drive.js', 'js/sync.js',
+  'js/boot.js', 'js/config.js', 'js/auth.js', 'js/oauth-callback.js', 'js/drive.js', 'js/sync.js', 'js/gdrive.js',
   'js/app.js', 'js/store.js', 'js/ui.js', 'js/icons.js', 'js/pdfcore.js', 'js/convert.js', 'js/viewers.js', 'js/zip.js', 'js/browser.js',
   'js/pdf/editor.js', 'js/pdf/model.js', 'js/pdf/render.js', 'js/pdf/export.js', 'js/pdf/pages.js', 'js/pdf/library.js',
   'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/pdf-lib.min.js', 'vendor/jszip.min.js', 'vendor/mammoth.browser.min.js', 'vendor/xlsx.full.min.js',

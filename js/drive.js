@@ -51,19 +51,49 @@ export async function about() {
   return r.user;
 }
 
-// Liste complète des fichiers visibles par l'application (space : 'drive' ou 'appDataFolder')
+// Liste complète des fichiers de la bibliothèque PDFipad (space : 'drive' ou 'appDataFolder').
+// Le filtre sur les propriétés est indispensable quand l'accès à tout le Drive est accordé.
+const LIB_Q = "trashed=false and (appProperties has { key='kind' and value='file' } or appProperties has { key='kind' and value='folder' } or appProperties has { key='pdfipad' and value='root' })";
 export async function listAll(space = 'drive') {
   const out = [];
   let pageToken = '';
   do {
     const r = await call('GET', `${API}/files?` + qs({
-      q: 'trashed=false', spaces: space, pageSize: 1000, pageToken,
+      q: space === 'drive' ? LIB_Q : 'trashed=false', spaces: space, pageSize: 1000, pageToken,
       fields: `nextPageToken,files(${FIELDS})`,
     }));
     out.push(...(r.files || []));
     pageToken = r.nextPageToken || '';
   } while (pageToken);
   return out;
+}
+
+// Explorateur : liste libre (requête Drive), y compris Drives partagés
+export async function query(q, { fields, driveId, orderBy = 'folder,name_natural', max = 2000 } = {}) {
+  const out = [];
+  let pageToken = '';
+  do {
+    const r = await call('GET', `${API}/files?` + qs({
+      q, pageSize: 1000, pageToken, orderBy, fields: `nextPageToken,files(${fields})`,
+      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true',
+      corpora: driveId ? 'drive' : '', driveId,
+    }));
+    out.push(...(r.files || []));
+    pageToken = r.nextPageToken || '';
+  } while (pageToken && out.length < max);
+  return out;
+}
+export async function sharedDrives() {
+  try { return (await call('GET', `${API}/drives?pageSize=100&fields=drives(id,name)`)).drives || []; }
+  catch { return []; }
+}
+export function get(id, fields = FIELDS) {
+  return call('GET', `${API}/files/${id}?` + qs({ fields, supportsAllDrives: 'true' }));
+}
+// Documents Google (Docs, Sheets, Slides…) : exportés en PDF
+export async function exportPdf(id) {
+  const r = await call('GET', `${API}/files/${id}/export?mimeType=application/pdf`, { raw: true });
+  return new Blob([await r.arrayBuffer()], { type: 'application/pdf' });
 }
 
 export function createFolder(name, parents, appProperties) {
@@ -78,7 +108,7 @@ export function patch(id, meta, { addParents, removeParents } = {}) {
 // Envoi d'un contenu (création si pas d'id), en mode « reprenable » : pas de limite de taille pratique
 export async function upload({ id, meta, blob, addParents, removeParents }) {
   const type = blob.type || 'application/octet-stream';
-  const init = await call(id ? 'PATCH' : 'POST', `${UP}/files${id ? '/' + id : ''}?` + qs({ uploadType: 'resumable', fields: FIELDS, addParents, removeParents }), {
+  const init = await call(id ? 'PATCH' : 'POST', `${UP}/files${id ? '/' + id : ''}?` + qs({ uploadType: 'resumable', fields: FIELDS, addParents, removeParents, supportsAllDrives: 'true' }), {
     json: meta, headers: { 'X-Upload-Content-Type': type }, raw: true,
   });
   const loc = init.headers.get('Location');
@@ -87,7 +117,7 @@ export async function upload({ id, meta, blob, addParents, removeParents }) {
 }
 
 export async function download(id) {
-  const r = await call('GET', `${API}/files/${id}?alt=media`, { raw: true });
+  const r = await call('GET', `${API}/files/${id}?alt=media&supportsAllDrives=true`, { raw: true });
   return r.blob();
 }
 
