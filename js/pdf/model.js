@@ -84,7 +84,8 @@ export function unionBox(boxes) {
 
 // ---------- Test de sélection ----------
 export function hitTest(o, x, y, tol) {
-  const w = (o.width || 1) / 2 + tol;
+  // bord en nuage : les arcs débordent du contour, on les accepte aussi
+  const w = (o.width || 1) / 2 + tol + (o.cloud && o.type === 'polygon' ? Math.max(6, (o.width || 1) * 4) : 0);
   switch (o.type) {
     case 'ink': case 'polyline': {
       const p = o.points;

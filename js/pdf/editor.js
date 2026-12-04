@@ -919,7 +919,7 @@ class Editor {
       case 'pen': case 'highlighter': {
         g.kind = 'ink'; g.pts = [[x, y, p]];
         // Trait sensible à la pression : l'aperçu est déjà le contour final, pour que rien ne « saute » au lever du stylet
-        g.pressure = t === 'pen' && e.pointerType === 'pen' && (this.prefs.pressure || 'on') === 'on';
+        g.pressure = t === 'pen' && e.pointerType === 'pen' && this.penTrace() === 'pressure';
         g.live = g.pressure
           ? this.liveEl(hit.pe, 'path', { fill: st.color, stroke: 'none', opacity: st.opacity })
           : this.liveEl(hit.pe, 'path', { fill: 'none', stroke: st.color, 'stroke-width': st.width, 'stroke-linecap': t === 'highlighter' ? 'butt' : 'round', 'stroke-linejoin': 'round', opacity: st.opacity });
@@ -933,7 +933,11 @@ class Editor {
       case 'callout': g.kind = 'callout'; g.live = this.liveEl(hit.pe, 'path', { fill: 'none', stroke: st.border || '#e53935', 'stroke-width': 1.2 }); break;
       case 'line': case 'arrow': case 'distance': case 'calibrate':
         g.kind = 'line'; g.live = this.liveEl(hit.pe, 'path', { fill: 'none', stroke: st.color, 'stroke-width': st.width, 'stroke-linecap': 'round' }); break;
-      case 'rect': case 'ellipse': case 'cloud':
+      case 'cloud':
+        if (st.shape === 'poly') { g.kind = 'multi'; break; }
+        if (st.shape === 'free') { g.kind = 'cloudfree'; g.pts = [[x, y]]; g.live = this.liveEl(hit.pe, 'path', { fill: st.fill || 'none', 'fill-opacity': st.fillOpacity ?? 1, stroke: st.color, 'stroke-width': st.width, 'stroke-linejoin': 'round' }); break; }
+      // falls through
+      case 'rect': case 'ellipse':
         g.kind = 'box'; g.live = this.liveEl(hit.pe, 'path', { fill: st.fill || 'none', 'fill-opacity': st.fillOpacity ?? 1, stroke: st.color, 'stroke-width': st.width }); break;
       case 'polygon': case 'polyline': case 'perimeter': case 'area': g.kind = 'multi'; break;
       case 'link': case 'redact':
@@ -941,6 +945,16 @@ class Editor {
       case 'sound': case 'date': case 'check': case 'cross': g.kind = 'tapPlace'; break;
       case 'hlText': case 'underline': case 'strike': case 'squiggly': g.kind = 'markup'; this.ensureText(hit.id); g.live = this.liveEl(hit.pe, 'g', { fill: st.color, opacity: .45 }); break;
     }
+  }
+  // Stylo : épaisseur constante ou sensible à la pression (réglage de l'outil, sinon réglage général)
+  penTrace() { return this.styles.pen?.trace || ((this.prefs.pressure || 'on') === 'on' ? 'pressure' : 'fixed'); }
+  // Nuage à main levée : contour simplifié en polygone (sommets modifiables ensuite)
+  freeCloudPts(pts, width) {
+    if (pts.length < 3) return pts.map(p => [p[0], p[1]]);
+    const arc = Math.max(6, width * 4);
+    let poly = M.simplify(pts.map(p => [p[0], p[1]]), Math.max(2, arc * 0.6));
+    if (poly.length > 3 && Math.hypot(poly[0][0] - poly.at(-1)[0], poly[0][1] - poly.at(-1)[1]) < arc * 1.5) poly = poly.slice(0, -1);
+    return poly.map(p => [round2(p[0]), round2(p[1])]);
   }
   wantsTouchPointer(e) {
     const onSel = this.sel && this.hitSelection(e.clientX, e.clientY);
@@ -976,6 +990,20 @@ class Editor {
         break;
       }
       case 'erase': for (const ev of events) { const [px, py] = this.toPage(g.pe, ev.clientX, ev.clientY); this.eraseAt(g, px, py); } break;
+      case 'cloudfree': {
+        for (const ev of events) {
+          const [px, py] = this.toPage(g.pe, ev.clientX, ev.clientY);
+          const last = g.pts[g.pts.length - 1];
+          if (Math.hypot(px - last[0], py - last[1]) * this.zoom >= 2) g.pts.push([px, py]);
+        }
+        if (!g.raf) g.raf = requestAnimationFrame(() => {
+          g.raf = 0;
+          if (!g.live.isConnected) return;
+          const poly = this.freeCloudPts(g.pts, st.width);
+          g.live.setAttribute('d', poly.length > 2 ? M.cloudPath(poly, Math.max(6, st.width * 4)) : M.polyPath(g.pts, false));
+        });
+        break;
+      }
       case 'select': g.pts = [[g.x0, g.y0], [x, y]]; this.drawMarquee(g); break;
       case 'lasso': g.pts.push([x, y]); this.drawMarquee(g); break;
       case 'textbox': { const r = norm(g.x0, g.y0, x, y); setAttrs(g.live, { x: r.x, y: r.y, width: r.w, height: r.h }); break; }
@@ -1076,6 +1104,14 @@ class Editor {
         if (this.tool === 'calibrate') { this.calibrate(pageId, Math.hypot(x - x0, y - y0)); break; }
         if (this.tool === 'distance') { this.addObj(pageId, this.newObj('measure', { kind: 'distance', points: [[x0, y0], [x, y]], color: st.color, width: st.width, size: st.size })); break; }
         this.addObj(pageId, this.newObj('line', { x1: x0, y1: y0, x2: x, y2: y, ...pick(st, ['color', 'width', 'opacity', 'dash']), endArrow: this.tool === 'arrow' ? (st.endArrow || 'open') : 'none', startArrow: this.tool === 'arrow' ? (st.startArrow || 'none') : 'none' }));
+        break;
+      }
+      case 'cloudfree': {
+        cancelAnimationFrame(g.raf);
+        const poly = this.freeCloudPts(g.pts, st.width);
+        const b = M.bbox({ type: 'polygon', points: poly });
+        if (poly.length < 3 || Math.max(b.w, b.h) * this.zoom < 12) break;
+        this.addObj(pageId, this.newObj('polygon', { points: poly, ...pick(st, ['color', 'width', 'opacity', 'dash', 'fill', 'fillOpacity']), cloud: true }));
         break;
       }
       case 'box': {
@@ -1199,8 +1235,9 @@ class Editor {
     if (!el) { el = document.createElementNS('http://www.w3.org/2000/svg', 'g'); el.setAttribute('class', 'multi-live'); m.pe.ui.append(el); }
     const st = this.styles[m.tool];
     const pts = m.hover ? [...m.pts, m.hover] : m.pts;
-    const closed = ['polygon', 'area', 'perimeter'].includes(m.tool);
-    let s = `<path d="${M.polyPath(pts, closed && pts.length > 2)}" fill="${closed && (st.fill || m.tool === 'area') ? (st.fill || st.color) : 'none'}" fill-opacity=".15" stroke="${st.color}" stroke-width="${st.width}" stroke-linejoin="round"/>`;
+    const closed = ['polygon', 'area', 'perimeter', 'cloud'].includes(m.tool);
+    const cloudy = (m.tool === 'cloud' || (m.tool === 'polygon' && st.cloud)) && pts.length > 2;
+    let s = `<path d="${cloudy ? M.cloudPath(pts, Math.max(6, st.width * 4)) : M.polyPath(pts, closed && pts.length > 2)}" fill="${closed && (st.fill || m.tool === 'area') ? (st.fill || st.color) : 'none'}" fill-opacity=".15" stroke="${st.color}" stroke-width="${st.width}" stroke-linejoin="round"/>`;
     for (const p of m.pts) s += `<circle cx="${p[0]}" cy="${p[1]}" r="${4 / this.zoom}" fill="#fff" stroke="${st.color}" stroke-width="${1.5 / this.zoom}"/>`;
     if (['perimeter', 'area'].includes(m.tool) && pts.length > 1) {
       const pg = this.st.pages.find(p => p.id === m.pageId);
@@ -1217,9 +1254,9 @@ class Editor {
     this.renderProps();
     if (cancel) return;
     const st = this.styles[m.tool];
-    const need = ['polygon', 'area', 'perimeter'].includes(m.tool) ? 3 : 2;
+    const need = ['polygon', 'area', 'perimeter', 'cloud'].includes(m.tool) ? 3 : 2;
     if (m.pts.length < need) return;
-    if (m.tool === 'polygon') this.addObj(m.pageId, this.newObj('polygon', { points: m.pts, ...pick(st, ['color', 'width', 'opacity', 'dash', 'fill', 'fillOpacity']), cloud: !!st.cloud }));
+    if (m.tool === 'polygon' || m.tool === 'cloud') this.addObj(m.pageId, this.newObj('polygon', { points: m.pts, ...pick(st, ['color', 'width', 'opacity', 'dash', 'fill', 'fillOpacity']), cloud: m.tool === 'cloud' || !!st.cloud }));
     else if (m.tool === 'polyline') this.addObj(m.pageId, this.newObj('polyline', { points: m.pts, ...pick(st, ['color', 'width', 'opacity', 'dash', 'endArrow', 'startArrow']) }));
     else this.addObj(m.pageId, this.newObj('measure', { kind: m.tool, points: m.pts, color: st.color, width: st.width, size: st.size }));
   }
@@ -1270,6 +1307,9 @@ class Editor {
     if (single && (single.type === 'line' || (single.type === 'measure' && single.kind === 'distance' && single.points.length === 2))) {
       const pts = single.type === 'line' ? [[single.x1, single.y1], [single.x2, single.y2]] : single.points;
       pts.forEach((p, i) => { s += `<circle data-h="p${i}" cx="${p[0]}" cy="${p[1]}" r="${hs}" fill="#fff" stroke="#2f6fdf" stroke-width="${1.5 / z}"/>`; });
+    } else if (single && (single.type === 'polygon' || single.type === 'polyline')) {
+      // polygone, nuage libre, polyligne : chaque sommet se déplace
+      single.points.forEach((p, i) => { s += `<circle data-h="p${i}" cx="${p[0]}" cy="${p[1]}" r="${hs}" fill="#fff" stroke="#2f6fdf" stroke-width="${1.5 / z}"/>`; });
     } else if (!(single && single.type === 'note')) {
       const X = [b.x - pad, b.x + b.w / 2, b.x + b.w + pad], Y = [b.y - pad, b.y + b.h / 2, b.y + b.h + pad];
       const hs2 = [['nw', 0, 0], ['n', 1, 0], ['ne', 2, 0], ['e', 2, 1], ['se', 2, 2], ['s', 1, 2], ['sw', 0, 2], ['w', 0, 1]];
@@ -1717,6 +1757,16 @@ class Editor {
         row.append(b);
       }
     }
+    // nuage : rectangle, polygone (points touchés) ou main levée
+    if (!editingSel && t === 'cloud') {
+      const row = sec('Forme du nuage');
+      const cur = target.shape || 'rect';
+      for (const [v, ic, lab] of [['rect', 'rect', 'Rectangle'], ['poly', 'polygon', 'Polygone'], ['free', 'pen', 'Main levée']]) {
+        const b = h(`<button class="tp-toggle ${cur === v ? 'on' : ''}">${icon(ic, 20)} ${lab}</button>`);
+        b.onclick = () => { this.finishMulti(true); set({ shape: v }); toast({ rect: 'Glissez pour tracer le nuage', poly: 'Touchez chaque angle, puis touchez le premier point pour fermer', free: 'Entourez librement la zone : le nuage suit votre tracé' }[v], 2600); };
+        row.append(b);
+      }
+    }
     // couleur
     const noColor = has('pan', 'select', 'lasso', 'eraser', 'image', 'signature', 'redact', 'link', 'sound') || (t === 'stamp' && !editingSel);
     if (!noColor) {
@@ -1728,6 +1778,16 @@ class Editor {
     if (has('pen', 'highlighter', 'line', 'arrow', 'rect', 'ellipse', 'polygon', 'polyline', 'cloud', 'distance', 'perimeter', 'area', 'calibrate', 'eraser', 'ink', 'measure', 'check', 'cross', 'mark')) {
       const max = has('eraser') ? 60 : has('highlighter') ? 40 : 24;
       wrap.append(this.sliderRow('Épaisseur', target.width ?? 2, has('eraser') ? 4 : 0.5, max, 0.5, v => `${fmt(v)} pt`, v => set({ width: v })));
+    }
+    // stylo : épaisseur constante ou variable selon la pression de l'Apple Pencil
+    if ((!editingSel && t === 'pen') || (editingSel && [...kinds].every(k => k === 'ink'))) {
+      const row = sec('Tracé');
+      const cur = editingSel ? (objs.every(o => o.pressure) ? 'pressure' : 'fixed') : this.penTrace();
+      for (const [v, lab] of [['fixed', 'Épaisseur constante'], ['pressure', 'Selon la pression']]) {
+        const b = h(`<button class="tp-toggle ${cur === v ? 'on' : ''}">${lab}</button>`);
+        b.onclick = () => set(editingSel ? { pressure: v === 'pressure' } : { trace: v });
+        row.append(b);
+      }
     }
     // style de bord
     if (has('line', 'arrow', 'rect', 'ellipse', 'polygon', 'polyline', 'cloud')) {
@@ -1752,10 +1812,12 @@ class Editor {
     // remplissage
     if (has('rect', 'ellipse', 'polygon', 'cloud')) {
       wrap.append(this.swatchRow('Remplissage', ['#000000', '#e53935', '#ffa726', '#43a047', '#1e5ad8'], target.fill, c => set({ fill: c }), true));
-      const row = sec('');
-      const b = h(`<button class="tp-toggle ${target.cloud || t === 'cloud' ? 'on' : ''}">${icon('cloud', 20)} Bord en nuage</button>`);
-      b.onclick = () => set({ cloud: !target.cloud });
-      row.append(b);
+      if (editingSel || t !== 'cloud') {
+        const row = sec('');
+        const b = h(`<button class="tp-toggle ${target.cloud ? 'on' : ''}">${icon('cloud', 20)} Bord en nuage</button>`);
+        b.onclick = () => set({ cloud: !target.cloud });
+        row.append(b);
+      }
     }
     // texte
     if (has('text', 'callout', 'date')) {
@@ -2478,9 +2540,10 @@ class Editor {
       <label>Dessin au doigt</label><select class="field" id="pf"><option value="auto">Auto (désactivé dès qu’un Apple Pencil est utilisé)</option><option value="on">Toujours autorisé</option><option value="off">Apple Pencil uniquement</option></select>
       <label>Pression du stylet</label><select class="field" id="pp"><option value="on">Épaisseur variable</option><option value="off">Épaisseur constante</option></select>
       <label>Auteur</label><input class="field" id="pa" value="${esc(this.prefs.author || '')}"></div>`);
-    $('#pf', body).value = this.prefs.finger || 'auto'; $('#pp', body).value = this.prefs.pressure || 'on';
+    $('#pf', body).value = this.prefs.finger || 'auto'; $('#pp', body).value = this.penTrace() === 'pressure' ? 'on' : 'off';
     if (!(await modal({ title: 'Stylet et saisie', body, actions: [{ label: 'Annuler', value: false }, { label: 'OK', primary: true, value: true }] }))) return;
     Object.assign(this.prefs, { finger: $('#pf', body).value, pressure: $('#pp', body).value, author: $('#pa', body).value.trim() });
+    if (this.styles.pen) { this.styles.pen.trace = $('#pp', body).value === 'on' ? 'pressure' : 'fixed'; this.saveStyles(); } // même réglage que dans le panneau du Stylo
     await S.setSetting('prefs', this.prefs);
     this.refreshToolbar();
   }
