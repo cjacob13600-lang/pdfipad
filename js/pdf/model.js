@@ -122,15 +122,54 @@ export function hitTest(o, x, y, tol) {
 }
 
 // Sélection par rectangle / lasso : l'objet est retenu si sa boîte est entièrement dans la zone
-export function inRect(o, r) {
+// Sélection : « totale » = l'objet doit être entièrement dans la zone ; « partielle » = il suffit que la zone le touche.
+export function inRect(o, r, partial = false) {
   const b = bbox(o);
-  return b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h;
+  if (!partial) return b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h;
+  if (b.x > r.x + r.w || b.x + b.w < r.x || b.y > r.y + r.h || b.y + b.h < r.y) return false;
+  return touchesPoly(o, [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]]);
 }
-export function inLasso(o, poly) {
+export function inLasso(o, poly, partial = false) {
+  if (partial) return touchesPoly(o, poly);
   const pts = samplePoints(o);
   let inside = 0;
   for (const p of pts) if (pointInPoly(p[0], p[1], poly)) inside++;
   return inside >= Math.max(1, pts.length * 0.8);
+}
+// Contours d'un objet : liste de [points, fermé]
+function outlines(o) {
+  switch (o.type) {
+    case 'ink': case 'polyline': return [[o.points, false]];
+    case 'polygon': return [[o.points, true]];
+    case 'measure': return [[o.points, o.kind !== 'distance']];
+    case 'line': return [[[[o.x1, o.y1], [o.x2, o.y2]], false]];
+    case 'markup': return o.rects.map(r => [[[r[0], r[1]], [r[0] + r[2], r[1]], [r[0] + r[2], r[1] + r[3]], [r[0], r[1] + r[3]]], true]);
+    case 'callout': return [[boxCorners(o), true], [[[o.ax, o.ay], calloutAnchor(o)], false]];
+    default: return [[boxCorners(o), true]];
+  }
+}
+function segCross(a, b, c, d) {
+  const o1 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const o2 = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+  const o3 = (d[0] - c[0]) * (a[1] - c[1]) - (d[1] - c[1]) * (a[0] - c[0]);
+  const o4 = (d[0] - c[0]) * (b[1] - c[1]) - (d[1] - c[1]) * (b[0] - c[0]);
+  return (o1 > 0) !== (o2 > 0) && (o3 > 0) !== (o4 > 0);
+}
+function touchesPoly(o, poly) {
+  const outs = outlines(o);
+  for (const [pts] of outs) for (const p of pts) if (pointInPoly(p[0], p[1], poly)) return true;
+  // la zone traverse l'objet sans contenir de sommet
+  const n = poly.length;
+  for (const [pts, closed] of outs) {
+    const m = pts.length, last = closed ? m : m - 1;
+    for (let i = 0; i < last; i++) {
+      const a = pts[i], b = pts[(i + 1) % m];
+      for (let j = 0; j < n; j++) if (segCross(a, b, poly[j], poly[(j + 1) % n])) return true;
+    }
+  }
+  // la zone est entièrement à l'intérieur d'une forme fermée
+  for (const [pts, closed] of outs) if (closed && pts.length > 2 && pointInPoly(poly[0][0], poly[0][1], pts)) return true;
+  return false;
 }
 function samplePoints(o) {
   switch (o.type) {
@@ -285,24 +324,66 @@ export function smoothPath(pts) {
   return d + `L${f2(l[0])} ${f2(l[1])}`;
 }
 // Contour d'un trait à épaisseur variable (pression) → chemin fermé à remplir
+// Rééchantillonnage à pas constant (interpole aussi la pression)
+function resample(pts, step) {
+  const out = [[pts[0][0], pts[0][1], pts[0][2] ?? .5]];
+  let a = out[0], acc = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const b = [pts[i][0], pts[i][1], pts[i][2] ?? .5];
+    let seg = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    while (seg > 0 && acc + seg >= step) {
+      const t = (step - acc) / seg;
+      const q = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+      out.push(q); a = q; acc = 0;
+      seg = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    }
+    acc += seg; a = b;
+  }
+  const last = pts.at(-1), tail = out.at(-1);
+  if (Math.hypot(last[0] - tail[0], last[1] - tail[1]) > step * 0.25) out.push([last[0], last[1], last[2] ?? .5]);
+  return out;
+}
+// Moyenne glissante d'une composante (extrémités conservées pour la position)
+function blur(P, idx, win, keepEnds) {
+  const n = P.length, out = P.map(p => p.slice());
+  for (let i = 0; i < n; i++) {
+    if (keepEnds && (i === 0 || i === n - 1)) continue;
+    let s = 0, w = 0;
+    for (let j = -win; j <= win; j++) {
+      const k = i + j;
+      if (k < 0 || k >= n) continue;
+      const wt = win + 1 - Math.abs(j);
+      s += P[k][idx] * wt; w += wt;
+    }
+    out[i][idx] = s / w;
+  }
+  return out;
+}
+const radius = (width, p) => width * (0.4 + p * 0.8) / 2;
+
+// Contour net d'un trait sensible à la pression : le tracé est rééchantillonné, les tremblements de position
+// et de pression sont lissés, puis les deux bords sont tracés en courbes.
 export function pressureOutline(pts, width) {
-  if (pts.length < 2) {
-    const [x, y] = pts[0], r = width * (0.5 + (pts[0][2] ?? .5) * .6) / 2;
+  if (pts.length < 2 || pts.every(p => Math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]) < 0.05)) {
+    const [x, y] = pts[0], r = radius(width, pts[0][2] ?? .5);
     return `M${f2(x - r)} ${f2(y)}a${f2(r)} ${f2(r)} 0 1 0 ${f2(2 * r)} 0a${f2(r)} ${f2(r)} 0 1 0 ${f2(-2 * r)} 0Z`;
   }
+  let P = resample(pts, Math.max(0.3, width * 0.3));
+  if (P.length < 2) P = [[pts[0][0], pts[0][1], pts[0][2] ?? .5], [pts.at(-1)[0], pts.at(-1)[1], pts.at(-1)[2] ?? .5]];
+  for (let k = 0; k < 2; k++) P = blur(blur(P, 0, 2, true), 1, 2, true);
+  P = blur(P, 2, 5, false);
   const left = [], right = [];
-  const n = pts.length;
+  const n = P.length;
   for (let i = 0; i < n; i++) {
-    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(n - 1, i + 1)];
+    const a = P[Math.max(0, i - 2)], b = P[Math.min(n - 1, i + 2)];
     let dx = b[0] - a[0], dy = b[1] - a[1];
     const len = Math.hypot(dx, dy) || 1; dx /= len; dy /= len;
-    const p = pts[i][2] ?? .5;
-    const r = width * (0.35 + p * 0.9) / 2;
-    left.push([pts[i][0] - dy * r, pts[i][1] + dx * r]);
-    right.push([pts[i][0] + dy * r, pts[i][1] - dx * r]);
+    const r = radius(width, P[i][2]);
+    left.push([P[i][0] - dy * r, P[i][1] + dx * r]);
+    right.push([P[i][0] + dy * r, P[i][1] - dx * r]);
   }
-  const rEnd = width * (0.35 + (pts[n - 1][2] ?? .5) * 0.9) / 2, rStart = width * (0.35 + (pts[0][2] ?? .5) * 0.9) / 2;
-  let d = smoothPath(left).replace(/^M/, 'M');
+  const rEnd = radius(width, P[n - 1][2]), rStart = radius(width, P[0][2]);
+  let d = smoothPath(left);
   d += `A${f2(rEnd)} ${f2(rEnd)} 0 0 0 ${f2(right[n - 1][0])} ${f2(right[n - 1][1])}`;
   d += smoothPath(right.reverse()).replace(/^M[^QL]+/, '');
   d += `A${f2(rStart)} ${f2(rStart)} 0 0 0 ${f2(left[0][0])} ${f2(left[0][1])}Z`;

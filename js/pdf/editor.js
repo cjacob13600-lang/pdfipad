@@ -300,6 +300,9 @@ class Editor {
       menu(btn, [
         { label: 'Sélection rectangle', icon: 'marquee', checked: this.tool === 'select', onClick: () => this.setTool('select') },
         { label: 'Sélection au lasso', icon: 'lasso', checked: this.tool === 'lasso', onClick: () => this.setTool('lasso') },
+        { sep: true },
+        { label: 'Objets entièrement dans la zone', checked: this.selMode() === 'full', onClick: () => this.setSelMode('full') },
+        { label: 'Objets touchés par la zone', checked: this.selMode() === 'partial', onClick: () => this.setSelMode('partial') },
       ], { title: 'Sélection' });
       return;
     }
@@ -320,6 +323,14 @@ class Editor {
     }
     const f = $('.ed-finger', this.root);
     if (f) { f.classList.toggle('on', this.fingerAllowed()); f.innerHTML = icon(this.fingerAllowed() ? 'fingerDraw' : 'pencilOnly'); f.title = this.fingerAllowed() ? 'Dessin au doigt activé' : 'Apple Pencil uniquement (le doigt fait défiler)'; }
+  }
+  // Sélection totale (objet entièrement inclus) ou partielle (objet touché par la zone)
+  selMode() { return this.prefs.selMode === 'partial' ? 'partial' : 'full'; }
+  async setSelMode(m) {
+    this.prefs.selMode = m;
+    await S.setSetting('prefs', this.prefs);
+    this.renderProps();
+    toast(m === 'partial' ? 'Sélection : tout objet touché par la zone' : 'Sélection : objets entièrement dans la zone');
   }
   fingerAllowed() {
     const m = this.prefs.finger || 'auto';
@@ -907,7 +918,11 @@ class Editor {
       }
       case 'pen': case 'highlighter': {
         g.kind = 'ink'; g.pts = [[x, y, p]];
-        g.live = this.liveEl(hit.pe, 'path', { fill: 'none', stroke: st.color, 'stroke-width': st.width, 'stroke-linecap': t === 'highlighter' ? 'butt' : 'round', 'stroke-linejoin': 'round', opacity: st.opacity });
+        // Trait sensible à la pression : l'aperçu est déjà le contour final, pour que rien ne « saute » au lever du stylet
+        g.pressure = t === 'pen' && e.pointerType === 'pen' && (this.prefs.pressure || 'on') === 'on';
+        g.live = g.pressure
+          ? this.liveEl(hit.pe, 'path', { fill: st.color, stroke: 'none', opacity: st.opacity })
+          : this.liveEl(hit.pe, 'path', { fill: 'none', stroke: st.color, 'stroke-width': st.width, 'stroke-linecap': t === 'highlighter' ? 'butt' : 'round', 'stroke-linejoin': 'round', opacity: st.opacity });
         if (t === 'highlighter') g.live.style.mixBlendMode = 'multiply';
         break;
       }
@@ -939,7 +954,8 @@ class Editor {
   onMove(e) {
     const g = this.gesture;
     if (!g || g.id !== e.pointerId) { this.hoverMulti(e); return; }
-    const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    let events = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    if (!events.length) events = [e];
     const [x, y] = this.toPage(g.pe, e.clientX, e.clientY);
     if (Math.hypot((x - g.x0) * this.zoom, (y - g.y0) * this.zoom) > 6) g.moved = true;
     g.x = x; g.y = y;
@@ -950,10 +966,13 @@ class Editor {
         for (const ev of events) {
           const [px, py] = this.toPage(g.pe, ev.clientX, ev.clientY);
           const last = g.pts[g.pts.length - 1];
-          if (Math.hypot(px - last[0], py - last[1]) * this.zoom < 1.2) continue;
+          if (Math.hypot(px - last[0], py - last[1]) * this.zoom < 0.8) continue;
           g.pts.push([px, py, ev.pointerType === 'pen' && ev.pressure ? ev.pressure : 0.5]);
         }
-        g.live.setAttribute('d', M.smoothPath(g.pts));
+        if (!g.raf) g.raf = requestAnimationFrame(() => {
+          g.raf = 0;
+          if (g.live.isConnected) g.live.setAttribute('d', g.pressure ? M.pressureOutline(g.pts, st.width) : M.smoothPath(g.pts));
+        });
         break;
       }
       case 'erase': for (const ev of events) { const [px, py] = this.toPage(g.pe, ev.clientX, ev.clientY); this.eraseAt(g, px, py); } break;
@@ -1010,9 +1029,10 @@ class Editor {
       }
       case 'ink': {
         if (g.pts.length === 1) g.pts.push([g.pts[0][0] + 0.3, g.pts[0][1] + 0.3, g.pts[0][2]]);
-        const pts = M.simplify(g.pts, 0.25 / Math.max(this.zoom, 0.5)).map(p => [round2(p[0]), round2(p[1]), Math.round((p[2] ?? .5) * 100) / 100]);
+        // simplification légère : la forme reste fidèle au geste, sans points superflus
+        const pts = M.simplify(g.pts, 0.12 / Math.max(this.zoom, 0.5)).map(p => [round2(p[0]), round2(p[1]), Math.round((p[2] ?? .5) * 100) / 100]);
         const hl = this.tool === 'highlighter';
-        const pressure = !hl && g.type === 'pen' && (this.prefs.pressure || 'on') === 'on';
+        const pressure = !!g.pressure;
         this.addObj(pageId, this.newObj('ink', { points: pts, color: st.color, width: st.width, opacity: st.opacity, hl, pressure }));
         break;
       }
@@ -1021,8 +1041,9 @@ class Editor {
         this.clearMarquee(g.pe);
         if (!g.moved) { const o = this.topHit(pageId, x, y); if (o && this.editable(o)) this.select(pageId, [o.id]); else this.clearSelection(); break; }
         const list = this.annots(pageId).filter(o => this.editable(o));
-        const ids = g.kind === 'select' ? list.filter(o => M.inRect(o, norm(x0, y0, x, y))).map(o => o.id)
-          : list.filter(o => M.inLasso(o, g.pts)).map(o => o.id);
+        const partial = this.selMode() === 'partial';
+        const ids = g.kind === 'select' ? list.filter(o => M.inRect(o, norm(x0, y0, x, y), partial)).map(o => o.id)
+          : list.filter(o => M.inLasso(o, g.pts, partial)).map(o => o.id);
         if (ids.length) this.select(pageId, ids); else this.clearSelection();
         break;
       }
