@@ -1317,6 +1317,12 @@ class Editor {
         for (let i = 0; i < vpts.length - (closed ? 0 : 1); i++) s += mid(`m${i}`, vpts[i], vpts[(i + 1) % vpts.length]);
       }
       vpts.forEach((p, i) => { s += vtx(`p${i}`, p); });
+      // aide affichée aux premières sélections
+      const seen = +(localStorage.getItem('pdfipad-vtx-hint') || 0);
+      if (!this.gesture && seen < 3 && this._vtxHintFor !== single.id) {
+        this._vtxHintFor = single.id; localStorage.setItem('pdfipad-vtx-hint', seen + 1);
+        toast('Sommets : glissez un point blanc pour le déplacer · glissez un point bleu pour ajouter un sommet · touchez deux fois un sommet pour le supprimer', 4500);
+      }
     } else if (single && single.type === 'ink') {
       // trait à main levée : points de contrôle répartis le long du trait, la courbe se déforme en douceur
       for (const [i, p] of this.inkControls(single)) s += vtx(`k${i}`, p);
