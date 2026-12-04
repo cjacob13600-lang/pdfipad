@@ -135,6 +135,8 @@ class Editor {
       this.prefs = await S.getSetting('prefs', {});
       this.styles = Object.assign(structuredClone(DEFAULT_STYLES), await S.getSetting('toolStyles', {}));
       for (const k of Object.keys(DEFAULT_STYLES)) this.styles[k] = { ...DEFAULT_STYLES[k], ...(this.styles[k] || {}) };
+      // v7 : le nuage passe une fois en tracé continu (main levée), demandé par l'utilisateur
+      if (!this.styles.cloud.v7) { this.styles.cloud.shape = 'free'; this.styles.cloud.v7 = 1; }
       this.curStamp = await S.getSetting('curStamp', null);
       this.curSignature = await S.getSetting('curSignature', null);
       this.tab = await S.getSetting('edTab', 'annot');
@@ -935,7 +937,7 @@ class Editor {
         g.kind = 'line'; g.live = this.liveEl(hit.pe, 'path', { fill: 'none', stroke: st.color, 'stroke-width': st.width, 'stroke-linecap': 'round' }); break;
       case 'cloud':
         if (st.shape === 'poly') { g.kind = 'multi'; break; }
-        if (st.shape === 'free') { g.kind = 'cloudfree'; g.pts = [[x, y]]; g.live = this.liveEl(hit.pe, 'path', { fill: st.fill || 'none', 'fill-opacity': st.fillOpacity ?? 1, stroke: st.color, 'stroke-width': st.width, 'stroke-linejoin': 'round' }); break; }
+        if (st.shape !== 'rect') { /* main levée par défaut : tracé continu au Pencil */ g.kind = 'cloudfree'; g.pts = [[x, y]]; g.live = this.liveEl(hit.pe, 'path', { fill: st.fill || 'none', 'fill-opacity': st.fillOpacity ?? 1, stroke: st.color, 'stroke-width': st.width, 'stroke-linejoin': 'round' }); break; }
       // falls through
       case 'rect': case 'ellipse':
         g.kind = 'box'; g.live = this.liveEl(hit.pe, 'path', { fill: st.fill || 'none', 'fill-opacity': st.fillOpacity ?? 1, stroke: st.color, 'stroke-width': st.width }); break;
@@ -1760,8 +1762,8 @@ class Editor {
     // nuage : rectangle, polygone (points touchés) ou main levée
     if (!editingSel && t === 'cloud') {
       const row = sec('Forme du nuage');
-      const cur = target.shape || 'rect';
-      for (const [v, ic, lab] of [['rect', 'rect', 'Rectangle'], ['poly', 'polygon', 'Polygone'], ['free', 'pen', 'Main levée']]) {
+      const cur = target.shape || 'free';
+      for (const [v, ic, lab] of [['free', 'pen', 'Main levée'], ['poly', 'polygon', 'Polygone'], ['rect', 'rect', 'Rectangle']]) {
         const b = h(`<button class="tp-toggle ${cur === v ? 'on' : ''}">${icon(ic, 20)} ${lab}</button>`);
         b.onclick = () => { this.finishMulti(true); set({ shape: v }); toast({ rect: 'Glissez pour tracer le nuage', poly: 'Touchez chaque angle, puis touchez le premier point pour fermer', free: 'Entourez librement la zone : le nuage suit votre tracé' }[v], 2600); };
         row.append(b);

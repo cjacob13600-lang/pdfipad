@@ -1,6 +1,6 @@
 // Service worker : fonctionnement hors ligne.
 // Changer VERSION à chaque mise à jour déployée pour forcer le renouvellement du cache.
-const VERSION = 'pdfipad-v6';
+const VERSION = 'pdfipad-v7';
 const FILES = [
   './', 'index.html', 'oauth.html', 'manifest.webmanifest',
   'css/app.css', 'css/editor.css', 'css/viewers.css',
