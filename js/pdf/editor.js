@@ -1306,15 +1306,27 @@ class Editor {
     g.setAttribute('class', 'selui');
     let s = `<rect x="${b.x - pad}" y="${b.y - pad}" width="${b.w + 2 * pad}" height="${b.h + 2 * pad}" fill="rgba(47,111,223,.05)" stroke="#2f6fdf" stroke-width="${1.2 / z}" stroke-dasharray="${5 / z} ${4 / z}"/>`;
     const single = objs.length === 1 ? objs[0] : null;
-    if (single && (single.type === 'line' || (single.type === 'measure' && single.kind === 'distance' && single.points.length === 2))) {
-      const pts = single.type === 'line' ? [[single.x1, single.y1], [single.x2, single.y2]] : single.points;
-      pts.forEach((p, i) => { s += `<circle data-h="p${i}" cx="${p[0]}" cy="${p[1]}" r="${hs}" fill="#fff" stroke="#2f6fdf" stroke-width="${1.5 / z}"/>`; });
-    } else if (single && (single.type === 'polygon' || single.type === 'polyline')) {
-      // polygone, nuage libre, polyligne : chaque sommet se déplace
-      single.points.forEach((p, i) => { s += `<circle data-h="p${i}" cx="${p[0]}" cy="${p[1]}" r="${hs}" fill="#fff" stroke="#2f6fdf" stroke-width="${1.5 / z}"/>`; });
+    const vtx = (k, p) => `<circle data-h="${k}" cx="${p[0]}" cy="${p[1]}" r="${hs}" fill="#fff" stroke="#2f6fdf" stroke-width="${1.5 / z}"/>`;
+    // « + » au milieu d'un segment : le faire glisser ajoute un sommet
+    const mid = (k, a, c) => `<circle data-h="${k}" cx="${(a[0] + c[0]) / 2}" cy="${(a[1] + c[1]) / 2}" r="${hs * 0.75}" fill="#2f6fdf" fill-opacity=".28" stroke="#2f6fdf" stroke-width="${1 / z}"/>`;
+    const vpts = single && M.vertexPts(single);
+    if (vpts) {
+      // sommets : lignes, flèches, polygones, nuages, polylignes, mesures
+      const closed = M.isClosedShape(single);
+      if (single.type !== 'measure' || single.kind !== 'distance') {
+        for (let i = 0; i < vpts.length - (closed ? 0 : 1); i++) s += mid(`m${i}`, vpts[i], vpts[(i + 1) % vpts.length]);
+      }
+      vpts.forEach((p, i) => { s += vtx(`p${i}`, p); });
+    } else if (single && single.type === 'ink') {
+      // trait à main levée : points de contrôle répartis le long du trait, la courbe se déforme en douceur
+      for (const [i, p] of this.inkControls(single)) s += vtx(`k${i}`, p);
     } else if (!(single && single.type === 'note')) {
       const X = [b.x - pad, b.x + b.w / 2, b.x + b.w + pad], Y = [b.y - pad, b.y + b.h / 2, b.y + b.h + pad];
-      const hs2 = [['nw', 0, 0], ['n', 1, 0], ['ne', 2, 0], ['e', 2, 1], ['se', 2, 2], ['s', 1, 2], ['sw', 0, 2], ['w', 0, 1]];
+      const rectShape = single && single.type === 'rect';
+      // rectangle (et nuage rectangulaire) : côtés pour redimensionner, coins pour déformer
+      const hs2 = rectShape ? [['n', 1, 0], ['e', 2, 1], ['s', 1, 2], ['w', 0, 1]]
+        : [['nw', 0, 0], ['n', 1, 0], ['ne', 2, 0], ['e', 2, 1], ['se', 2, 2], ['s', 1, 2], ['sw', 0, 2], ['w', 0, 1]];
+      if (rectShape) M.rectPts(single).forEach((p, i) => { s += vtx(`c${i}`, p); });
       for (const [k, i, j] of hs2) s += `<rect data-h="${k}" x="${X[i] - hs}" y="${Y[j] - hs}" width="${2 * hs}" height="${2 * hs}" rx="${2 / z}" fill="#fff" stroke="#2f6fdf" stroke-width="${1.5 / z}"/>`;
       if (single && single.type === 'callout') s += `<circle data-h="tip" cx="${single.ax}" cy="${single.ay}" r="${hs}" fill="#fff" stroke="#e53935" stroke-width="${1.5 / z}"/>`;
     }
@@ -1378,8 +1390,36 @@ class Editor {
     }
     this.renderSelectionUi(g.pageId);
   }
+  // Points de contrôle d'un trait à main levée : [indice du point, position]
+  inkControls(o) {
+    const pts = o.points;
+    if (pts.length < 2) return [[0, pts[0]]];
+    const acc = [0];
+    for (let i = 1; i < pts.length; i++) acc.push(acc[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    const L = acc.at(-1);
+    const n = Math.max(2, Math.min(12, Math.round(L * this.zoom / 70) + 1));
+    const out = [];
+    for (let k = 0; k < n; k++) {
+      const s = L * k / (n - 1);
+      let j = 0; while (j < pts.length - 1 && acc[j] < s) j++;
+      out.push([j, pts[j]]);
+    }
+    return out.filter((c, i, a) => i === 0 || c[0] !== a[i - 1][0]);
+  }
   startHandle(e, which) {
     e.preventDefault(); e.stopPropagation();
+    // double-toucher un sommet le supprime (polygones, nuages, polylignes, mesures)
+    const now = performance.now(), last = this._vtxTap;
+    this._vtxTap = { which, t: now };
+    if (which[0] === 'p' && last && last.which === which && now - last.t < 380) {
+      const o = this.selObjs()[0], i = +which.slice(1);
+      const min = M.isClosedShape(o) ? 3 : 2;
+      if (o && o.points && o.points.length > min && !(o.type === 'measure' && o.kind === 'distance')) {
+        this.checkpoint(); o.points.splice(i, 1); o.modified = Date.now();
+        this._vtxTap = null; this.markDirty(); this.renderAnnots(this.sel.pageId);
+        return;
+      }
+    }
     const pe = this.pageEls.get(this.sel.pageId);
     const [x, y] = this.toPage(pe, e.clientX, e.clientY);
     this.capture(e.pointerId);
@@ -1388,7 +1428,31 @@ class Editor {
   }
   dragHandle(g, x, y) {
     const objs = this.selObjs();
-    const w = g.which;
+    let w = g.which;
+    // milieu d'un segment : insère un nouveau sommet (une ligne devient une polyligne)
+    if (w[0] === 'm') {
+      const o = objs[0], i = +w.slice(1);
+      if (o.type === 'line') { o.type = 'polyline'; o.points = [[o.x1, o.y1], [o.x2, o.y2]]; delete o.x1; delete o.y1; delete o.x2; delete o.y2; }
+      o.points.splice(i + 1, 0, [x, y]);
+      w = g.which = 'p' + (i + 1);
+    }
+    // coin d'un rectangle : il devient un polygone (le bord en nuage est conservé)
+    if (w[0] === 'c') {
+      const o = objs[0];
+      o.points = M.rectPts(o); o.type = 'polygon';
+      delete o.x; delete o.y; delete o.w; delete o.h;
+      w = g.which = 'p' + w.slice(1);
+    }
+    if (w[0] === 'k') {
+      // déformation douce d'un trait : les points voisins suivent, de moins en moins en s'éloignant
+      const o = objs[0], src = g.orig[0].points, i = +w.slice(1);
+      const acc = [0];
+      for (let j = 1; j < src.length; j++) acc.push(acc[j - 1] + Math.hypot(src[j][0] - src[j - 1][0], src[j][1] - src[j - 1][1]));
+      const sig = Math.max(acc.at(-1) / Math.max(1, this.inkControls(g.orig[0]).length - 1) * 0.6, 4);
+      const dx = x - g.x0, dy = y - g.y0;
+      o.points = src.map((p, j) => { const k = Math.exp(-0.5 * ((acc[j] - acc[i]) / sig) ** 2); return [round2(p[0] + dx * k), round2(p[1] + dy * k), ...p.slice(2)]; });
+      this.renderAnnots(g.pageId); return;
+    }
     if (w[0] === 'p') {
       const i = +w.slice(1), o = objs[0];
       if (o.type === 'line') { if (i === 0) { o.x1 = x; o.y1 = y; } else { o.x2 = x; o.y2 = y; } }

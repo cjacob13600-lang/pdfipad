@@ -83,6 +83,14 @@ export function unionBox(boxes) {
 }
 
 // ---------- Test de sélection ----------
+// Sommets modifiables d'un objet (null s'il n'en a pas)
+export function vertexPts(o) {
+  if (o.type === 'line') return [[o.x1, o.y1], [o.x2, o.y2]];
+  if (['polygon', 'polyline', 'measure'].includes(o.type) && o.points) return o.points;
+  return null;
+}
+export const isClosedShape = (o) => o.type === 'polygon' || (o.type === 'measure' && o.kind !== 'distance');
+
 export function hitTest(o, x, y, tol) {
   // bord en nuage : les arcs débordent du contour, on les accepte aussi
   const w = (o.width || 1) / 2 + tol + (o.cloud && o.type === 'polygon' ? Math.max(6, (o.width || 1) * 4) : 0);
