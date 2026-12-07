@@ -15,9 +15,9 @@ const rotAttr = o => (o.rot ? ` transform="rotate(${o.rot} ${n2(o.x + o.w / 2)} 
 export function objSvg(o, ctx) {
   switch (o.type) {
     case 'ink': {
-      if (o.hl) return `<path d="${M.smoothPath(o.points)}" fill="none" stroke="${o.color}" stroke-width="${n2(o.width)}" stroke-linecap="butt" stroke-linejoin="round" opacity="${o.opacity ?? .4}" style="mix-blend-mode:multiply"/>`;
+      if (o.hl) return `<path d="${M.inkPath(o.points, o.width)}" fill="none" stroke="${o.color}" stroke-width="${n2(o.width)}" stroke-linecap="butt" stroke-linejoin="round" opacity="${o.opacity ?? .4}" style="mix-blend-mode:multiply"/>`;
       if (o.pressure) return `<path d="${M.pressureOutline(o.points, o.width)}" fill="${o.color}"${op(o)}/>`;
-      return `<path d="${M.smoothPath(o.points)}" fill="none" ${strokeAttrs({ ...o, dash: null })}${op(o)}/>`;
+      return `<path d="${M.inkPath(o.points, o.width)}" fill="none" ${strokeAttrs({ ...o, dash: null })}${op(o)}/>`;
     }
     case 'line': {
       let s = `<line x1="${n2(o.x1)}" y1="${n2(o.y1)}" x2="${n2(o.x2)}" y2="${n2(o.y2)}" ${strokeAttrs(o)}/>`;

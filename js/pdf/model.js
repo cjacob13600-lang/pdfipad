@@ -368,21 +368,80 @@ function blur(P, idx, win, keepEnds) {
   }
   return out;
 }
-const radius = (width, p) => width * (0.4 + p * 0.8) / 2;
+// Épaisseur selon la pression : variation modérée (60 % à 110 % de l'épaisseur choisie) pour éviter les pâtés
+const radius = (width, p) => width * (0.6 + p * 0.5) / 2;
 
-// Contour net d'un trait sensible à la pression : le tracé est rééchantillonné, les tremblements de position
-// et de pression sont lissés, puis les deux bords sont tracés en courbes.
+// Lissage d'un trait à main levée, commun aux deux modes (épaisseur constante ou pression) :
+// 1. rééchantillonnage à pas régulier ;
+// 2. découpe aux angles vifs (rebroussements des lettres : n, r, t, v, accents) pour ne pas les arrondir ni les empâter ;
+// 3. dans chaque morceau, les tremblements du Pencil sont gommés (moyenne glissante des positions, extrémités fixes).
+// Filtre des points bruts : chaque point est remplacé par la moyenne de ses voisins proches (dans le temps et
+// dans l'espace). Les tremblements d'un Pencil lent (points très serrés) disparaissent, la forme des lettres reste.
+function despeckle(pts, rho) {
+  const n = pts.length, out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    if (i === 0 || i === n - 1) { out[i] = [pts[i][0], pts[i][1], pts[i][2] ?? .5]; continue; }
+    let sx = 0, sy = 0, c = 0;
+    for (let j = Math.max(0, i - 10); j <= Math.min(n - 1, i + 10); j++) {
+      if (Math.hypot(pts[j][0] - pts[i][0], pts[j][1] - pts[i][1]) > rho) continue;
+      sx += pts[j][0]; sy += pts[j][1]; c++;
+    }
+    out[i] = [sx / c, sy / c, pts[i][2] ?? .5];
+  }
+  return out;
+}
+function inkSegments(pts, width) {
+  const step = Math.min(0.6, Math.max(0.2, width * 0.15));
+  const win = Math.max(2, Math.round(Math.min(2, Math.max(0.6, width * 0.5)) / step)); // portée du lissage ≈ ½ épaisseur
+  let P = resample(despeckle(pts, Math.min(1.2, Math.max(0.3, width * 0.4))), step);
+  if (P.length < 2) P = [[pts[0][0], pts[0][1], pts[0][2] ?? .5], [pts.at(-1)[0], pts.at(-1)[1], pts.at(-1)[2] ?? .5]];
+  P = blur(P, 2, 5, false); // pression lissée sur tout le trait
+  const n = P.length;
+  // angles vifs : changement de direction de plus de 70° mesuré sur une portée d'environ 1,5 fois l'épaisseur
+  const k = Math.max(2, Math.round(width * 0.75 / step));
+  const turn = new Float32Array(n);
+  for (let i = k; i < n - k; i++) {
+    const ax = P[i][0] - P[i - k][0], ay = P[i][1] - P[i - k][1], bx = P[i + k][0] - P[i][0], by = P[i + k][1] - P[i][1];
+    const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+    if (la < 1e-6 || lb < 1e-6) continue;
+    turn[i] = Math.acos(Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb))));
+  }
+  const cuts = [];
+  for (let i = k; i < n - k; i++) {
+    if (turn[i] < 1.22) continue; // 70°
+    let best = i; while (i + 1 < n - k && turn[i + 1] >= 1.22) { i++; if (turn[i] > turn[best]) best = i; }
+    if (!cuts.length || best - cuts.at(-1) > k) cuts.push(best);
+  }
+  const bounds = [0, ...cuts, n - 1];
+  const segs = [];
+  for (let s = 0; s < bounds.length - 1; s++) {
+    let seg = P.slice(bounds[s], bounds[s + 1] + 1);
+    if (seg.length > 2) for (let r = 0; r < 2; r++) seg = blur(blur(seg, 0, win, true), 1, win, true);
+    segs.push(seg);
+  }
+  return segs;
+}
+
+// Trait à épaisseur constante (et surligneur) : ligne centrale lissée, angles vifs conservés
+export function inkPath(pts, width = 2) {
+  if (pts.length < 3) return smoothPath(pts);
+  const segs = inkSegments(pts, width);
+  return segs.map((s, i) => i === 0 ? smoothPath(s) : smoothPath(s).replace(/^M/, 'L')).join('');
+}
+
+// Contour net d'un trait sensible à la pression : un contour fermé par morceau (entre deux angles vifs),
+// tous tournant dans le même sens, pour que leur réunion se remplisse sans trou ni tache.
 export function pressureOutline(pts, width) {
   if (pts.length < 2 || pts.every(p => Math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]) < 0.05)) {
     const [x, y] = pts[0], r = radius(width, pts[0][2] ?? .5);
     return `M${f2(x - r)} ${f2(y)}a${f2(r)} ${f2(r)} 0 1 0 ${f2(2 * r)} 0a${f2(r)} ${f2(r)} 0 1 0 ${f2(-2 * r)} 0Z`;
   }
-  let P = resample(pts, Math.max(0.3, width * 0.3));
-  if (P.length < 2) P = [[pts[0][0], pts[0][1], pts[0][2] ?? .5], [pts.at(-1)[0], pts.at(-1)[1], pts.at(-1)[2] ?? .5]];
-  for (let k = 0; k < 2; k++) P = blur(blur(P, 0, 2, true), 1, 2, true);
-  P = blur(P, 2, 5, false);
-  const left = [], right = [];
+  return inkSegments(pts, width).map(P => segmentOutline(P, width)).join('');
+}
+function segmentOutline(P, width) {
   const n = P.length;
+  if (n < 2) { const [x, y] = P[0], r = radius(width, P[0][2]); return `M${f2(x - r)} ${f2(y)}a${f2(r)} ${f2(r)} 0 1 0 ${f2(2 * r)} 0a${f2(r)} ${f2(r)} 0 1 0 ${f2(-2 * r)} 0Z`; }
+  const left = [], right = [];
   for (let i = 0; i < n; i++) {
     const a = P[Math.max(0, i - 2)], b = P[Math.min(n - 1, i + 2)];
     let dx = b[0] - a[0], dy = b[1] - a[1];

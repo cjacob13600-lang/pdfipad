@@ -987,7 +987,7 @@ class Editor {
         }
         if (!g.raf) g.raf = requestAnimationFrame(() => {
           g.raf = 0;
-          if (g.live.isConnected) g.live.setAttribute('d', g.pressure ? M.pressureOutline(g.pts, st.width) : M.smoothPath(g.pts));
+          if (g.live.isConnected) g.live.setAttribute('d', g.pressure ? M.pressureOutline(g.pts, st.width) : M.inkPath(g.pts, st.width));
         });
         break;
       }

@@ -146,9 +146,9 @@ export async function exportDoc(st, getBytes, { annotations = true, pageIds = nu
       try {
         switch (o.type) {
           case 'ink':
-            if (o.hl) svg(M.smoothPath(o.points), { borderColor: col(o.color), borderWidth: o.width, borderOpacity: o.opacity ?? .4, borderLineCap: 0, blendMode: BlendMode.Multiply });
+            if (o.hl) svg(M.inkPath(o.points, o.width), { borderColor: col(o.color), borderWidth: o.width, borderOpacity: o.opacity ?? .4, borderLineCap: 0, blendMode: BlendMode.Multiply });
             else if (o.pressure) svg(M.pressureOutline(o.points, o.width), { color: col(o.color), opacity: o.opacity ?? 1 });
-            else svg(M.smoothPath(o.points), stroke({ ...o, dash: null }));
+            else svg(M.inkPath(o.points, o.width), stroke({ ...o, dash: null }));
             break;
           case 'line':
             svg(`M${o.x1} ${o.y1}L${o.x2} ${o.y2}`, stroke(o));
