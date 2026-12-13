@@ -89,12 +89,17 @@ function authUrl({ hint, select, extra = [] } = {}) {
   return 'https://accounts.google.com/o/oauth2/v2/auth?' + q;
 }
 
+const isStandalone = () => navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+
 // Connexion : fenêtre surgissante, sinon redirection de la page entière. Doit être appelée depuis un geste (toucher, clic).
 export function signIn({ select = false, extra = [] } = {}) {
   if (!configured()) return Promise.reject(new Error('Connexion Google non configurée (js/config.js).'));
   if (extra.length) localStorage.setItem(EXTRA_KEY, JSON.stringify([...new Set([...extraScopes(), ...extra])]));
   const acct = knownAccount();
   const url = authUrl({ hint: acct?.email, select: select || !acct || extra.length > 0, extra });
+  // Application installée (icône sur l'écran d'accueil) : la connexion se fait dans la fenêtre même de l'application.
+  // Sur iPad, une fenêtre séparée ne partage pas toujours son stockage avec l'application : le retour de Google s'y perdait.
+  if (isStandalone()) { location.assign(url); return new Promise(() => { }); }
   const w = 480, hgt = 640;
   const pop = window.open(url, 'pdfipad-oauth', `width=${w},height=${hgt},left=${(screen.width - w) / 2},top=${(screen.height - hgt) / 2}`);
   if (!pop) { location.assign(url); return new Promise(() => { }); }
