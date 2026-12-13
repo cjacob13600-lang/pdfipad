@@ -594,7 +594,7 @@ class Editor {
   freePage(pe) {
     if (pe.task) { pe.task.cancel(); pe.task = null; }
     pe.canvas.width = pe.canvas.height = 0; pe.rendered = 0;
-    pe.detail.width = pe.detail.height = 0; pe.detail.style.display = 'none';
+    pe.detail.width = pe.detail.height = 0; pe.detail.style.display = 'none'; pe.dkey = '';
   }
   async renderPage(pg, pe, scale) {
     if (pe.task) { pe.task.cancel(); pe.task = null; }
@@ -623,6 +623,8 @@ class Editor {
     } catch (e) {
       if (e && e.name === 'RenderingCancelledException') return;
       console.warn('Rendu page', e);
+    } finally {
+      freeCanvas(c); // Safari (iPad) ne libère la mémoire d'un canvas que si on le vide explicitement
     }
   }
   drawRotatedImage(ctx, img, pg, scale) {
@@ -671,8 +673,12 @@ class Editor {
       const x1 = Math.max(r.left, sr.left), y1 = Math.max(r.top, sr.top), x2 = Math.min(r.right, sr.right), y2 = Math.min(r.bottom, sr.bottom);
       if (x2 <= x1 || y2 <= y1) { pe.detail.style.display = 'none'; continue; }
       const rx = x1 - r.left, ry = y1 - r.top, rw = x2 - x1, rh = y2 - y1;
+      // zone déjà rendue au même zoom : rien à refaire
+      const dkey = [want, pg.rot, pe.key, Math.round(rx), Math.round(ry), Math.round(rw), Math.round(rh)].join(':');
+      if (pe.dkey === dkey && pe.detail.style.display === 'block') continue;
       const token = (pe.dtoken = (pe.dtoken || 0) + 1);
       const page = await this.pdfDocs[pg.src.doc].getPage(pg.src.i + 1);
+      if (token !== pe.dtoken) continue;
       const vp = page.getViewport({ scale: want, rotation: pg.rot });
       const c = document.createElement('canvas');
       c.width = Math.round(rw * dpr); c.height = Math.round(rh * dpr);
@@ -682,12 +688,14 @@ class Editor {
         if (pe.dtask) pe.dtask.cancel();
         pe.dtask = page.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -rx * dpr, -ry * dpr], annotationMode: 1 });
         await pe.dtask.promise;
+        if (token !== pe.dtoken) continue;
+        const d = pe.detail;
+        d.width = c.width; d.height = c.height;
+        d.getContext('2d').drawImage(c, 0, 0);
+        Object.assign(d.style, { display: 'block', left: rx + 'px', top: ry + 'px', width: rw + 'px', height: rh + 'px' });
+        pe.dkey = dkey;
       } catch (e) { continue; }
-      if (token !== pe.dtoken) continue;
-      const d = pe.detail;
-      d.width = c.width; d.height = c.height;
-      d.getContext('2d').drawImage(c, 0, 0);
-      Object.assign(d.style, { display: 'block', left: rx + 'px', top: ry + 'px', width: rw + 'px', height: rh + 'px' });
+      finally { freeCanvas(c); }
     }
   }
 
@@ -776,9 +784,13 @@ class Editor {
   markDirty() { this.dirty = true; this.st.dirty = true; this.updateUndo(); this.updateStatus(); this.save(); }
   restore(snap) {
     const s = JSON.parse(snap);
+    // Pages inchangées (cas courant : annuler un trait, une forme…) : on ne redessine que les annotations,
+    // sans toucher au rendu du PDF. Sur iPad, redessiner le plan à chaque annulation saturait la mémoire (écran blanc).
+    const samePages = JSON.stringify(s.pages) === JSON.stringify(this.st.pages);
     Object.assign(this.st, s);
     this.clearSelection(false);
-    this.layout();
+    if (samePages) { for (const pg of this.st.pages) if (this.pageEls.has(pg.id)) this.renderAnnots(pg.id); }
+    else this.layout();
     this.markDirty();
   }
   undo() { this.commitTextEdit(); this.finishMulti(true); if (!this.undoStack.length) return; this.redoStack.push(this.snapshot()); this.restore(this.undoStack.pop()); }
@@ -2497,7 +2509,7 @@ class Editor {
       img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
       await img.decode();
       ctx.drawImage(img, 0, 0, c.width, c.height);
-      const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+      const blob = await new Promise(r => c.toBlob(r, 'image/png')); freeCanvas(c);
       b.close();
       const name = this.item.name.replace(/\.pdf$/i, '') + ` - page ${this.currentPageIndex() + 1}.png`;
       const choice = await modal({ title: 'Image de la page', body: '<p class="dlg-text">Que faire de l’image ?</p>', actions: [{ label: 'Enregistrer ici', value: 'save' }, { label: 'Partager', primary: true, value: 'share' }] });
@@ -2599,7 +2611,7 @@ class Editor {
         const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
         const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
         await p.render({ canvasContext: ctx, viewport: vp }).promise;
-        zip.file(`${base} - page ${String(i).padStart(3, '0')}.png`, await new Promise(r => c.toBlob(r, 'image/png')));
+        zip.file(`${base} - page ${String(i).padStart(3, '0')}.png`, await new Promise(r => c.toBlob(r, 'image/png'))); freeCanvas(c);
       }
       d.destroy();
       const blob = await zip.generateAsync({ type: 'blob' });
@@ -2633,6 +2645,8 @@ function norm(x0, y0, x1, y1) { return { x: Math.min(x0, x1), y: Math.min(y0, y1
 function setAttrs(el, a) { for (const [k, v] of Object.entries(a)) if (v != null) el.setAttribute(k, v); }
 function pick(o, keys) { const r = {}; for (const k of keys) if (o[k] !== undefined) r[k] = o[k]; return r; }
 const round2 = v => Math.round(v * 100) / 100;
+// Libère la mémoire d'un canvas temporaire (indispensable sur iPad : sinon les pages finissent par s'afficher en blanc)
+const freeCanvas = c => { if (c) { c.width = 0; c.height = 0; } };
 function fmt(v) { return String(Math.round(v * 100) / 100).replace('.', ','); }
 const normTxt = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 function annotLabel(o, scale) {

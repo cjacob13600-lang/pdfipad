@@ -24,14 +24,14 @@ export async function openPdf(data) {
 
 // Miniature de la première page (data URL JPEG)
 export async function pdfThumb(blob, maxW = 240) {
-  let doc;
+  let doc, c;
   try {
     doc = await openPdf(blob);
     const page = await doc.getPage(1);
     const vp1 = page.getViewport({ scale: 1 });
     const scale = Math.min(maxW / vp1.width, (maxW * 1.4) / vp1.height) * 1.5;
     const vp = page.getViewport({ scale });
-    const c = document.createElement('canvas');
+    c = document.createElement('canvas');
     c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
     const ctx = c.getContext('2d');
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
@@ -42,6 +42,7 @@ export async function pdfThumb(blob, maxW = 240) {
     return null;
   } finally {
     if (doc) doc.destroy();
+    if (c) { c.width = 0; c.height = 0; } // libère la mémoire (iPad)
   }
 }
 
