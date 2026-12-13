@@ -39,6 +39,10 @@ Fonctions :
 - Accrochage aux objets (façon AutoCAD), bouton à côté des Calques : extrémité, milieu, centre, centre géométrique, quadrant, intersection, perpendiculaire, tangente, proche (au choix avec la flèche). Il s'accroche au dessin vectoriel du plan PDF en sous-face et aux annotations de tous les calques visibles. Il fonctionne pour les lignes, flèches, rectangles, ellipses, polygones, polylignes, nuages (polygone ou rectangle), mesures, étalonnage et le déplacement des sommets. Un plan scanné ou exporté en image n'offre pas de points accrochables.
 - Sélection par rectangle ou lasso en pointillés : déplacer, redimensionner, dupliquer, copier-coller, premier plan / arrière-plan, verrouiller.
 - Calques : affichage, verrouillage, ordre, déplacement d'objets d'un calque à l'autre.
+  - La corbeille de chaque calque le supprime avec ses dessins ; supprimer le dernier calque le remplace par un calque vide. Annuler ↶ restaure tout.
+  - Le menu « … » d'un calque permet de le renommer, de sélectionner ses dessins de la page (pour les déplacer, changer leur style ou les supprimer) et d'effacer tous ses dessins en gardant le calque.
+  - Les dessins de n'importe quel calque visible et non verrouillé se sélectionnent d'un toucher. La zone de toucher est plus large au doigt qu'au stylet ou à la souris.
+  - Toucher un dessin d'un calque verrouillé affiche un message qui explique comment le déverrouiller.
 - Bibliothèque d'outils : styles enregistrés, tampons, signatures, éléments réutilisables.
 - Pages : miniatures, rotation, duplication, suppression, réorganisation par glisser, insertion (page vierge, PDF, images, photo), extraction.
 - Recherche dans le texte, sommaire, signets, liste des annotations exportable en CSV.

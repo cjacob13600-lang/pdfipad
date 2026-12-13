@@ -1010,19 +1010,30 @@ class Editor {
     return L ? L.id : this.st.layers[0].id;
   }
   topHit(pageId, x, y) {
-    const tol = 6 / this.zoom;
+    // au doigt, un trait fin est difficile à viser : tolérance plus large qu'à la souris
+    const px = this.ptrType === 'touch' ? 16 : this.ptrType === 'pen' ? 10 : 6;
+    const tol = px / this.zoom;
     const list = this.annots(pageId);
-    const order = this.st.layers.map(l => l.id);
-    // du calque le plus haut au plus bas, et du dernier objet dessiné au premier
+    let locked = null;
+    // du calque le plus haut au plus bas, et du dernier objet dessiné au premier ;
+    // un dessin modifiable passe avant un dessin d'un calque verrouillé posé au-dessus
     for (const L of [...this.st.layers].reverse()) {
       if (!L.visible) continue;
       for (let i = list.length - 1; i >= 0; i--) {
         const o = list[i];
-        if ((o.layer || order[0]) !== L.id) continue;
-        if (M.hitTest(o, x, y, tol)) return o;
+        if (this.layerOf(o) !== L) continue;
+        if (!M.hitTest(o, x, y, tol)) continue;
+        if (this.editable(o)) return o;
+        locked ||= o;
       }
     }
-    return null;
+    return locked;
+  }
+  // Dessin touché mais non modifiable : on dit pourquoi
+  lockedHint(o) {
+    if (!o || this.editable(o)) return;
+    const L = this.layerOf(o);
+    toast(L.locked ? `Ce dessin est sur le calque verrouillé « ${L.name} » (Calques → cadenas)` : 'Ce dessin est verrouillé (menu Plus → Déverrouiller les objets)', 3200);
   }
   newObj(type, props) {
     return { id: M.uid(), type, layer: this.activeLayer(), author: this.prefs.author || '', created: Date.now(), modified: Date.now(), ...props };
@@ -1039,6 +1050,7 @@ class Editor {
   // =====================================================================
   onDown(e) {
     if (e.pointerType === 'pen') { this.penSeen = true; this.refreshToolbar(); }
+    this.ptrType = e.pointerType; // tolérance de sélection adaptée au doigt / stylet / souris
     if (e.button && e.button !== 0) return;
     if (e.target.closest('.ed-textedit, .sel-menu')) return;
     if (this.gesture) return;
@@ -1238,7 +1250,7 @@ class Editor {
       case 'erase': break;
       case 'select': case 'lasso': {
         this.clearMarquee(g.pe);
-        if (!g.moved) { const o = this.topHit(pageId, x, y); if (o && this.editable(o)) this.select(pageId, [o.id]); else this.clearSelection(); break; }
+        if (!g.moved) { const o = this.topHit(pageId, x, y); if (o && this.editable(o)) this.select(pageId, [o.id]); else { this.clearSelection(); this.lockedHint(o); } break; }
         const list = this.annots(pageId).filter(o => this.editable(o));
         const partial = this.selMode() === 'partial';
         const ids = g.kind === 'select' ? list.filter(o => M.inRect(o, norm(x0, y0, x, y), partial)).map(o => o.id)
@@ -2471,7 +2483,8 @@ class Editor {
           <button class="ly-name" data-l="act">${esc(L.name)} <em>${count}</em></button>
           <button class="icon-btn small" data-l="up" title="Monter">${icon('chevronDown', 16, 'style="transform:rotate(180deg)"')}</button>
           <button class="icon-btn small" data-l="down" title="Descendre">${icon('chevronDown', 16)}</button>
-          <button class="icon-btn small" data-l="more">${icon('more', 16)}</button></div>`);
+          <button class="icon-btn small" data-l="more" title="Autres actions">${icon('more', 16)}</button>
+          <button class="icon-btn small ly-del" data-l="del" title="Supprimer le calque">${icon('trash', 18)}</button></div>`);
         row.onclick = async (e) => {
           const b = e.target.closest('[data-l]'); if (!b) return;
           const a = b.dataset.l, i = this.st.layers.indexOf(L);
@@ -2480,17 +2493,19 @@ class Editor {
           else if (a === 'lock') { this.checkpoint(); L.locked = !L.locked; this.clearSelection(); }
           else if (a === 'up' && i < this.st.layers.length - 1) { this.checkpoint(); [this.st.layers[i], this.st.layers[i + 1]] = [this.st.layers[i + 1], this.st.layers[i]]; this.layout(); }
           else if (a === 'down' && i > 0) { this.checkpoint(); [this.st.layers[i], this.st.layers[i - 1]] = [this.st.layers[i - 1], this.st.layers[i]]; this.layout(); }
+          else if (a === 'del') { await this.deleteLayer(L); this.layersPanel(anchor); return; }
           else if (a === 'more') {
-            menu(b, [
+            // le menu remplace le panneau : on le place à l'endroit du bouton avant qu'il disparaisse
+            const r = b.getBoundingClientRect();
+            const pageId = this.st.pages[this.currentPageIndex()]?.id;
+            const onPage = pageId ? this.annots(pageId).filter(o => this.layerOf(o) === L) : [];
+            menu({ x: r.right, y: r.bottom }, [
               { label: 'Renommer', icon: 'edit', onClick: async () => { const n = await promptDlg('Nom du calque', L.name, { selectBase: false }); if (n) { this.checkpoint(); L.name = n; } this.layersPanel(anchor); } },
-              { label: 'Supprimer le calque et ses objets', icon: 'trash', danger: true, disabled: this.st.layers.length < 2, onClick: async () => {
-                if (!(await confirmDlg(`Supprimer « ${L.name} » et ses ${count} objet(s) ?`, { ok: 'Supprimer', danger: true }))) return;
-                this.checkpoint();
-                for (const k of Object.keys(this.st.annots)) this.st.annots[k] = this.st.annots[k].filter(o => (o.layer || this.st.layers[0].id) !== L.id);
-                this.st.layers = this.st.layers.filter(x => x !== L);
-                this.layout(); this.layersPanel(anchor);
-              } },
-            ]);
+              { label: `Sélectionner ses dessins de cette page (${onPage.length})`, icon: 'marquee', disabled: !onPage.length, onClick: () => this.selectLayer(L, pageId) },
+              { sep: true },
+              { label: `Effacer tous ses dessins (${count})`, icon: 'eraser', danger: true, disabled: !count, onClick: async () => { await this.clearLayer(L, count); this.layersPanel(anchor); } },
+              { label: 'Supprimer le calque', icon: 'trash', danger: true, onClick: async () => { await this.deleteLayer(L); this.layersPanel(anchor); } },
+            ], { align: 'end', title: L.name });
             return;
           }
           render();
@@ -2507,6 +2522,40 @@ class Editor {
       this.layersPanel(anchor);
     };
     render();
+  }
+  layerObjCount(L) { return Object.values(this.st.annots).reduce((n, a) => n + a.filter(o => this.layerOf(o) === L).length, 0); }
+  // Supprime un calque et ses dessins (le dernier calque est remplacé par un calque vide)
+  async deleteLayer(L) {
+    const n = this.layerObjCount(L);
+    const msg = n ? `Supprimer le calque « ${L.name} » et ses ${n} dessin${n > 1 ? 's' : ''} ? (Annuler ↶ reste possible)` : `Supprimer le calque « ${L.name} » ?`;
+    if (!(await confirmDlg(msg, { ok: 'Supprimer', danger: true }))) return false;
+    this.checkpoint();
+    this.clearSelection(false);
+    for (const k of Object.keys(this.st.annots)) this.st.annots[k] = this.st.annots[k].filter(o => this.layerOf(o) !== L);
+    this.st.layers = this.st.layers.filter(x => x !== L);
+    if (!this.st.layers.length) this.st.layers.push({ id: 'L' + M.uid(), name: 'Annotations', visible: true, locked: false });
+    if (!this.st.layers.some(x => x.id === this.st.activeLayer)) this.st.activeLayer = this.activeLayer();
+    this.layout(); this.save();
+    toast(`Calque « ${L.name} » supprimé`);
+    return true;
+  }
+  // Efface les dessins d'un calque sur toutes les pages, en gardant le calque
+  async clearLayer(L, n) {
+    if (!(await confirmDlg(`Effacer les ${n} dessin${n > 1 ? 's' : ''} du calque « ${L.name} » sur toutes les pages ? (Annuler ↶ reste possible)`, { ok: 'Effacer', danger: true }))) return;
+    this.checkpoint();
+    this.clearSelection(false);
+    for (const k of Object.keys(this.st.annots)) this.st.annots[k] = this.st.annots[k].filter(o => this.layerOf(o) !== L);
+    this.layout(); this.save();
+  }
+  // Sélectionne les dessins d'un calque sur la page en cours (pour les déplacer, les modifier ou les supprimer)
+  selectLayer(L, pageId) {
+    if (!L.visible) { toast('Affichez d’abord ce calque (icône œil)'); return; }
+    if (L.locked) { toast('Déverrouillez d’abord ce calque (icône cadenas)'); return; }
+    const ids = this.annots(pageId).filter(o => this.layerOf(o) === L && !o.locked).map(o => o.id);
+    if (!ids.length) { toast('Aucun dessin modifiable de ce calque sur cette page'); return; }
+    if (!['select', 'lasso', 'pan'].includes(this.tool)) this.setTool('select');
+    this.select(pageId, ids);
+    toast(`${ids.length} dessin${ids.length > 1 ? 's' : ''} sélectionné${ids.length > 1 ? 's' : ''}`);
   }
 
   // =====================================================================

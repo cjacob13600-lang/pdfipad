@@ -35,8 +35,13 @@ export function modal(opts) {
     const body = $('.modal-body', back);
     if (typeof opts.body === 'string') body.innerHTML = opts.body; else if (opts.body) body.append(opts.body);
     let done = false;
+    // Un panneau ouvert sous la fenêtre ne doit pas « avaler » le premier toucher :
+    // il passe sous la fenêtre le temps qu'elle est ouverte
+    const under = $$('.pop-back');
+    under.forEach(p => { p.style.zIndex = '999'; });
     const close = (v) => {
       if (done) return; done = true;
+      under.forEach(p => { p.style.zIndex = ''; });
       back.classList.remove('show');
       setTimeout(() => back.remove(), 180);
       opts.onClose && opts.onClose(v);
