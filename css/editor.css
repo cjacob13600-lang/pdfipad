@@ -247,3 +247,16 @@
 .an-link { pointer-events: none; }
 @media (max-width: 1100px) { .ed-tab { padding: 10px 9px 15px; font-size: 14.5px; } .tbtn .tlabel { font-size: 14px; } }
 @media (max-width: 900px) { .tbtn .tlabel { display: none; } .ed-tab { font-size: 13.5px; padding: 8px 7px 13px; } }
+
+/* Accrochage aux objets */
+.ed-snapgrp { display: inline-flex; align-items: center; border-radius: 10px; }
+.ed-snapgrp .ed-snap-opt { width: 22px; min-width: 22px; padding: 0; }
+.ed-snapgrp.on { background: var(--accent-soft); }
+.ed-snapgrp.on .ed-snap { color: var(--accent); }
+.snap-pop { width: 340px; max-height: 76vh; overflow: auto; padding: 4px 6px 10px; }
+.snap-pop label.row { padding: 6px 10px; justify-content: flex-start; }
+.snap-pop label.row span { flex: 1; }
+.snap-pop .snap-main { border-bottom: 1px solid var(--line, #e3e3e8); margin-bottom: 4px; }
+.snap-glyph { flex: none; }
+.snap-all { display: flex; gap: 8px; padding: 4px 10px 8px; }
+.snap-help { font-size: 12px; color: var(--fg3); margin: 8px 10px 0; line-height: 1.4; }

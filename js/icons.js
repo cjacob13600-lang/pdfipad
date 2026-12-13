@@ -111,6 +111,7 @@ const P = {
   pressure: '<path d="M3 17c4-1 5-10 9-10s5 9 9 10" stroke-width="1.2"/><path d="M8 14c1-3 2.5-5 4-5" stroke-width="3"/>',
   fingerDraw: '<path d="M9 12V5.5a1.5 1.5 0 0 1 3 0V11l4.6 1a2 2 0 0 1 1.6 2.3L17 20H10l-4-5.2a1.5 1.5 0 0 1 2.2-2z"/>',
   pencilOnly: '<path d="M4 20l1.2-4.6L15.6 5a2 2 0 0 1 2.8 0l.6.6a2 2 0 0 1 0 2.8L8.6 18.8z"/>',
+  snap: '<rect x="8" y="8" width="8" height="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
   group: '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/><path d="M7 13v4a1 1 0 0 0 1 1h3M17 11V7a1 1 0 0 0-1-1h-3"/>',
   dup: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3M14 11v6M11 14h6"/>',
   paste: '<rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/>',

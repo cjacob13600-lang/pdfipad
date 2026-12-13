@@ -36,6 +36,7 @@ Fonctions :
 - Compresser un PDF (copie allégée en images JPEG), toutes les pages en images (ZIP).
 - Tampons prédéfinis (Approuvé, Visa, Bon pour exécution, Non conforme…) et personnalisables, avec date et auteur automatiques. Signatures manuscrites enregistrées. Images.
 - Mesures : distance, périmètre, surface. Échelle par page ou pour tout le document (1:50, 1:100…) ou étalonnage sur une cote connue.
+- Accrochage aux objets (façon AutoCAD), bouton à côté des Calques : extrémité, milieu, centre, centre géométrique, quadrant, intersection, perpendiculaire, tangente, proche (au choix avec la flèche). Il s'accroche au dessin vectoriel du plan PDF en sous-face et aux annotations de tous les calques visibles. Il fonctionne pour les lignes, flèches, rectangles, ellipses, polygones, polylignes, nuages (polygone ou rectangle), mesures, étalonnage et le déplacement des sommets. Un plan scanné ou exporté en image n'offre pas de points accrochables.
 - Sélection par rectangle ou lasso en pointillés : déplacer, redimensionner, dupliquer, copier-coller, premier plan / arrière-plan, verrouiller.
 - Calques : affichage, verrouillage, ordre, déplacement d'objets d'un calque à l'autre.
 - Bibliothèque d'outils : styles enregistrés, tampons, signatures, éléments réutilisables.

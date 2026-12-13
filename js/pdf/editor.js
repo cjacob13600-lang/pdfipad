@@ -6,6 +6,7 @@ import { pdfjs, openPdf, viewportTransform, normalizeImage, PAGE_SIZES } from '.
 import * as M from './model.js';
 import { pageSvg, objSvg } from './render.js';
 import { exportDoc, bytesGetter } from './export.js';
+import { SNAP_MODES, DEFAULT_SNAP, pdfGeometry, annotGeometry, findSnap, markerSvg } from './snap.js';
 
 // ---------- Outils ----------
 export const TOOLS = {
@@ -206,6 +207,7 @@ class Editor {
         </div>
         <div class="ed-tools-c"></div>
         <div class="ed-tools-r">
+          <span class="ed-snapgrp"><button class="icon-btn ed-snap" data-a="snap" title="Accrochage aux objets">${icon('snap')}</button><button class="icon-btn ed-snap-opt" data-a="snapOpt" title="Choisir les accroches">${icon('chevronDown', 14)}</button></span>
           <button class="icon-btn" data-a="layers" title="Calques">${icon('layers')}</button>
           <button class="icon-btn" data-a="library" title="Bibliothèque d’outils">${icon('library')}</button>
           <button class="icon-btn ed-finger" data-a="finger" title="Dessin au doigt / Apple Pencil uniquement">${icon('fingerDraw')}</button>
@@ -239,7 +241,7 @@ class Editor {
         close: () => this.close(), undo: () => this.undo(), redo: () => this.redo(), side: () => this.toggleSide('bookmarks'),
         search: () => this.toggleSearch(), pages: () => this.openPageManager(), layers: () => this.layersPanel(b), library: () => this.libraryPanel(b),
         more: () => this.moreMenu(b), view: () => this.viewMenu(b), favEdit: () => this.editFavorites(),
-        finger: () => this.toggleFinger(),
+        finger: () => this.toggleFinger(), snap: () => this.toggleSnap(), snapOpt: () => this.snapPanel(b),
         zoomIn: () => this.setZoom(this.zoom * 1.25), zoomOut: () => this.setZoom(this.zoom / 1.25), fit: () => this.fitWidth(),
       }[a];
       fn && fn();
@@ -325,6 +327,146 @@ class Editor {
     }
     const f = $('.ed-finger', this.root);
     if (f) { f.classList.toggle('on', this.fingerAllowed()); f.innerHTML = icon(this.fingerAllowed() ? 'fingerDraw' : 'pencilOnly'); f.title = this.fingerAllowed() ? 'Dessin au doigt activé' : 'Apple Pencil uniquement (le doigt fait défiler)'; }
+    const sn = $('.ed-snapgrp', this.root);
+    if (sn) { const on = this.snapCfg().on; sn.classList.toggle('on', on); $('.ed-snap', sn).title = on ? 'Accrochage aux objets : activé' : 'Accrochage aux objets : désactivé'; }
+  }
+
+  // =====================================================================
+  //  Accrochage aux objets (façon AutoCAD)
+  // =====================================================================
+  snapCfg() {
+    const s = this.prefs.snap || {};
+    return { ...DEFAULT_SNAP, ...s, modes: { ...DEFAULT_SNAP.modes, ...(s.modes || {}) } };
+  }
+  async saveSnap(cfg) {
+    this.prefs.snap = cfg;
+    this.refreshToolbar();
+    if (!cfg.on) this.clearSnapMark();
+    else this.preloadSnap();
+    await S.setSetting('prefs', this.prefs);
+  }
+  async toggleSnap() {
+    const cfg = this.snapCfg();
+    cfg.on = !cfg.on;
+    await this.saveSnap(cfg);
+    const n = Object.values(cfg.modes).filter(Boolean).length;
+    toast(cfg.on ? `Accrochage activé (${n} type${n > 1 ? 's' : ''} d’accroche) — la flèche à côté du bouton permet de les choisir` : 'Accrochage désactivé', cfg.on ? 3200 : 1800);
+  }
+  snapPanel(anchor) {
+    const glyph = (mode) => `<svg class="snap-glyph" viewBox="0 0 24 24" width="22" height="22">${markerSvg({ mode, x: 12, y: 12 }, 1.1, false)}</svg>`;
+    const wrap = h(`<div class="snap-pop"><div class="pop-title">Accrochage aux objets</div>
+      <label class="row snap-main"><span><b>Activer l’accrochage</b></span><input type="checkbox" data-k="on"></label>
+      <div class="pop-title">Types d’accroche</div>
+      <div class="snap-modes">${SNAP_MODES.map(([k, l]) => `<label class="row">${glyph(k)}<span>${l}</span><input type="checkbox" data-m="${k}"></label>`).join('')}</div>
+      <div class="snap-all"><button class="btn small" data-all="1">Tout cocher</button><button class="btn small" data-all="0">Tout décocher</button></div>
+      <div class="pop-title">S’accrocher sur</div>
+      <label class="row"><span>Le plan (dessin du PDF en sous-face)</span><input type="checkbox" data-k="pdf"></label>
+      <label class="row"><span>Les annotations de tous les calques visibles</span><input type="checkbox" data-k="annots"></label>
+      <p class="snap-help">Pendant le tracé d’une ligne, d’une forme, d’une polyligne, d’une mesure ou le déplacement d’un sommet, le point se colle au repère jaune affiché. Les accroches Perpendiculaire et Tangente partent du point précédent.</p></div>`);
+    const cfg = this.snapCfg();
+    const sync = () => {
+      for (const c of $$('[data-k]', wrap)) c.checked = !!cfg[c.dataset.k];
+      for (const c of $$('[data-m]', wrap)) c.checked = !!cfg.modes[c.dataset.m];
+    };
+    sync();
+    wrap.addEventListener('change', (e) => {
+      const c = e.target;
+      if (c.dataset.k) cfg[c.dataset.k] = c.checked;
+      if (c.dataset.m) { cfg.modes[c.dataset.m] = c.checked; if (c.checked) cfg.on = true; }
+      sync(); this.saveSnap(cfg);
+    });
+    for (const b of $$('[data-all]', wrap)) b.onclick = () => { for (const [k] of SNAP_MODES) cfg.modes[k] = b.dataset.all === '1'; if (b.dataset.all === '1') cfg.on = true; sync(); this.saveSnap(cfg); };
+    popover(anchor, wrap, { align: 'end' });
+  }
+  // L'accrochage s'applique aux outils qui posent des points précis
+  snapTool(t = this.tool) {
+    if (['line', 'arrow', 'distance', 'calibrate', 'rect', 'ellipse', 'polygon', 'polyline', 'perimeter', 'area'].includes(t)) return true;
+    return t === 'cloud' && this.styles.cloud?.shape !== 'free' && this.styles.cloud?.shape !== undefined;
+  }
+  snapping(kind) {
+    if (!this.snapCfg().on) return false;
+    if (kind === 'handle') return true;
+    return this.snapTool();
+  }
+  // Géométrie vectorielle du plan PDF (lue une fois par page, en arrière-plan)
+  pdfGeo(pageId, pe) {
+    const pg = this.st.pages.find(p => p.id === pageId);
+    if (!pg || pg.src.t !== 'pdf' || !this.pdfDocs[pg.src.doc]) return null;
+    const key = pe.key + ':' + pg.view.join(',');
+    this.snapCache ||= new Map();
+    const c = this.snapCache.get(key);
+    if (c) { if (c.geo) { this.snapCache.delete(key); this.snapCache.set(key, c); } return c.geo || null; }
+    const entry = { geo: null };
+    this.snapCache.set(key, entry);
+    const t0 = performance.now();
+    const slow = setTimeout(() => toast('Accrochage : lecture du dessin du plan…', 2000), 700);
+    (async () => {
+      try {
+        const page = await this.pdfDocs[pg.src.doc].getPage(pg.src.i + 1);
+        entry.geo = await pdfGeometry(page, pg, pe.w, pe.h);
+      } catch (e) { console.warn('Accrochage : lecture du plan impossible', e); entry.geo = annotGeometry([], pe.w, pe.h); }
+      clearTimeout(slow);
+      if (performance.now() - t0 > 700) toast('Accrochage prêt sur ce plan', 1500);
+      // on garde la géométrie de quelques pages seulement (mémoire de l'iPad)
+      while (this.snapCache.size > 4) this.snapCache.delete(this.snapCache.keys().next().value);
+    })();
+    return null;
+  }
+  preloadSnap() {
+    if (!this.snapCfg().on || !this.snapCfg().pdf) return;
+    const pg = this.st.pages[this.currentPageIndex()];
+    const pe = pg && this.pageEls.get(pg.id);
+    if (pe) this.pdfGeo(pg.id, pe);
+  }
+  snapGeos(pageId, pe, exclude) {
+    const cfg = this.snapCfg(), out = [];
+    if (cfg.pdf) out.push(this.pdfGeo(pageId, pe));
+    if (cfg.annots) {
+      const exKey = exclude ? [...exclude].join(',') : '';
+      if (!pe.snapAnn || pe.snapAnnEx !== exKey) {
+        const vis = new Set(this.st.layers.filter(L => L.visible).map(L => L.id)), first = this.st.layers[0].id;
+        const objs = this.annots(pageId).filter(o => vis.has(o.layer || first) && !(exclude && exclude.has(o.id)));
+        pe.snapAnn = annotGeometry(objs, pe.w, pe.h); pe.snapAnnEx = exKey;
+      }
+      out.push(pe.snapAnn);
+    }
+    return out;
+  }
+  // Point accroché (ou le point d'origine s'il n'y a rien à proximité) + repère jaune
+  snapAt(pageId, pe, x, y, { base, exclude, touch } = {}) {
+    const R = (touch ? 24 : 14) / this.zoom;
+    const m = findSnap(this.snapGeos(pageId, pe, exclude), [x, y], R, this.snapCfg().modes, base);
+    this.drawSnapMark(pe, m);
+    return m ? [m.x, m.y] : [x, y];
+  }
+  drawSnapMark(pe, m) {
+    if (this._snapPe && this._snapPe !== pe) this.clearSnapMark();
+    let el = pe.ui.querySelector('.snap-layer');
+    if (!el) { el = document.createElementNS('http://www.w3.org/2000/svg', 'g'); el.setAttribute('class', 'snap-layer'); }
+    pe.ui.append(el); // toujours au premier plan
+    el.innerHTML = m ? markerSvg(m, 1 / this.zoom) : '';
+    this._snapPe = pe;
+  }
+  clearSnapMark() {
+    if (this._snapPe) this._snapPe.ui.querySelectorAll('.snap-layer').forEach(e => e.remove());
+    this._snapPe = null;
+  }
+  // Point de départ des accroches Perpendiculaire / Tangente pour une poignée déplacée
+  handleBase(g) {
+    const o = this.selObjs()[0]; if (!o || g.which[0] !== 'p') return null;
+    const i = +g.which.slice(1);
+    if (o.type === 'line') return i === 0 ? [o.x2, o.y2] : [o.x1, o.y1];
+    const P = o.points; if (!P || P.length < 2) return null;
+    return i > 0 ? P[i - 1] : (M.isClosedShape(o) ? P[P.length - 1] : P[1]);
+  }
+  // Survol (souris, ou Apple Pencil qui survole l'écran) : affiche l'accroche avant de poser le point
+  hoverSnap(e) {
+    if (e.pointerType === 'touch' || !this.snapping()) { if (this._snapPe) this.clearSnapMark(); return null; }
+    const hit = this.multi ? { id: this.multi.pageId, pe: this.multi.pe } : this.pageAt(e.clientX, e.clientY);
+    if (!hit) { this.clearSnapMark(); return null; }
+    const [x, y] = this.toPage(hit.pe, e.clientX, e.clientY);
+    const base = this.multi && this.multi.pts.length ? this.multi.pts[this.multi.pts.length - 1] : null;
+    return this.snapAt(hit.id, hit.pe, x, y, { base });
   }
   // Sélection totale (objet entièrement inclus) ou partielle (objet touché par la zone)
   selMode() { return this.prefs.selMode === 'partial' ? 'partial' : 'full'; }
@@ -348,6 +490,7 @@ class Editor {
 
   setTool(t) {
     this.finishMulti();
+    this.clearSnapMark();
     this.commitTextEdit();
     if (this.propsPop) { this.propsPop.close(); this.propsPop = null; }
     if (t !== 'select' && t !== 'lasso' && t !== 'pan') this.clearSelection();
@@ -356,6 +499,7 @@ class Editor {
     this.refreshToolbar();
     this.renderProps();
     this.scroller.dataset.tool = t;
+    if (this.snapCfg().on && this.snapTool(t)) this.preloadSnap();
     if (TOOLS[t].group === 'markup') { const i = this.currentPageIndex(); for (const pg of this.st.pages.slice(Math.max(0, i - 1), i + 2)) this.ensureText(pg.id); }
     const hint = TOOL_HINTS[t];
     if (hint && !this._hinted?.has(t)) { (this._hinted ||= new Set()).add(t); toast(hint, 3200); }
@@ -702,6 +846,7 @@ class Editor {
   renderAnnots(pageId) {
     const pe = this.pageEls.get(pageId);
     if (!pe) return;
+    pe.snapAnn = null; // géométrie d'accrochage des annotations à recalculer
     const pg = this.st.pages.find(p => p.id === pageId);
     const ctx = { assetUrl: id => this.assetUrl(id), scaleFor: () => pg.scale || this.st.scale };
     const skip = this.editing && this.editing.pageId === pageId ? this.editing.obj.id : null;
@@ -903,7 +1048,7 @@ class Editor {
     const handle = e.target.closest('[data-h]');
     if (handle && this.sel) { this.startHandle(e, handle.dataset.h); return; }
     if (!hit) { if (!touchScroll) this.clearSelection(); return; }
-    const [x, y] = this.toPage(hit.pe, e.clientX, e.clientY);
+    let [x, y] = this.toPage(hit.pe, e.clientX, e.clientY);
     const p = e.pressure && e.pointerType === 'pen' ? e.pressure : 0.5;
     const g = { id: e.pointerId, pageId: hit.id, pe: hit.pe, x0: x, y0: y, x, y, t0: performance.now(), type: e.pointerType, moved: false };
 
@@ -922,6 +1067,12 @@ class Editor {
     this.capture(e.pointerId);
     this.gesture = g;
     g.touchLock = true;
+    if (this.snapping()) {
+      // accrochage du premier point (et départ des accroches perpendiculaire / tangente pour les polylignes)
+      const base = this.multi && this.multi.pageId === hit.id && this.multi.pts.length ? this.multi.pts[this.multi.pts.length - 1] : null;
+      [x, y] = this.snapAt(hit.id, hit.pe, x, y, { base, touch: e.pointerType === 'touch' });
+      g.x0 = g.x = x; g.y0 = g.y = y;
+    }
     const st = this.styles[t] || {};
     switch (t) {
       case 'select': case 'lasso': {
@@ -984,8 +1135,12 @@ class Editor {
     if (!g || g.id !== e.pointerId) { this.hoverMulti(e); return; }
     let events = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     if (!events.length) events = [e];
-    const [x, y] = this.toPage(g.pe, e.clientX, e.clientY);
+    let [x, y] = this.toPage(g.pe, e.clientX, e.clientY);
     if (Math.hypot((x - g.x0) * this.zoom, (y - g.y0) * this.zoom) > 6) g.moved = true;
+    if ((g.kind === 'line' || g.kind === 'box' || g.kind === 'multi' || (g.kind === 'handle' && g.which[0] !== 'k')) && this.snapping(g.kind)) {
+      const base = g.kind === 'line' ? [g.x0, g.y0] : g.kind === 'multi' ? (this.multi && this.multi.pts.length ? this.multi.pts[this.multi.pts.length - 1] : null) : g.kind === 'handle' ? this.handleBase(g) : null;
+      [x, y] = this.snapAt(g.pageId, g.pe, x, y, { base, exclude: g.kind === 'handle' && this.sel ? this.sel.ids : null, touch: e.pointerType === 'touch' });
+    }
     g.x = x; g.y = y;
     const st = this.styles[this.tool] || {};
     switch (g.kind) {
@@ -1041,6 +1196,7 @@ class Editor {
         g.live.innerHTML = rects.map(r => `<rect x="${r[0]}" y="${r[1]}" width="${r[2]}" height="${r[3]}"/>`).join('');
         break;
       }
+      case 'multi': if (this.multi && this.multi.pageId === g.pageId) { this.multi.hover = [x, y]; this.drawMulti(); } break;
       case 'move': this.dragMove(g, x, y); break;
       case 'handle': this.dragHandle(g, x, y); break;
     }
@@ -1050,6 +1206,7 @@ class Editor {
     const g = this.gesture;
     if (!g || g.id !== e.pointerId) return;
     this.gesture = null;
+    if (this._snapPe) this.clearSnapMark();
     clearTimeout(g.longTimer);
     if (g.live && g.kind !== 'markup') g.live.remove();
     if (g.live && g.kind === 'markup') g.live.remove();
@@ -1171,6 +1328,7 @@ class Editor {
   onCancel(e) {
     const g = this.gesture;
     if (!g || g.id !== e.pointerId) return;
+    if (this._snapPe) this.clearSnapMark();
     clearTimeout(g.longTimer);
     if (g.live) g.live.remove();
     if (g.pe) this.clearMarquee(g.pe);
@@ -1238,9 +1396,10 @@ class Editor {
     this.drawMulti();
   }
   hoverMulti(e) {
+    const s = this.hoverSnap(e);
     const m = this.multi; if (!m) return;
     if (e.pointerType === 'touch') return;
-    const [x, y] = this.toPage(m.pe, e.clientX, e.clientY);
+    const [x, y] = s || this.toPage(m.pe, e.clientX, e.clientY);
     m.hover = [x, y]; this.drawMulti();
   }
   drawMulti() {
