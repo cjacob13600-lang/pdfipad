@@ -23,24 +23,36 @@ function openDb(name) {
       for (const n of ['blobs', 'thumbs', 'docs']) if (!db.objectStoreNames.contains(n)) db.createObjectStore(n, { keyPath: 'id' });
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'key' });
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // iPad (Safari) peut fermer la connexion de lui-même (veille, manque de mémoire) :
+      // on l'oublie pour que le prochain accès rouvre la base
+      db.onclose = () => { if (dbConn === db) { dbConn = null; dbp = null; } };
+      db.onversionchange = () => { try { db.close(); } catch { } if (dbConn === db) { dbConn = null; dbp = null; } };
+      dbConn = db;
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
 }
+let dbConn = null;
 function open() {
-  if (!dbp) dbp = openDb(DB_NAME);
+  if (!dbp) { const p = dbp = openDb(DB_NAME); p.catch(() => { if (dbp === p) dbp = null; }); }
   return dbp;
 }
+// Connexion fermée par le système : « The database connection is closing », InvalidStateError
+const isClosed = e => e && (e.name === 'InvalidStateError' || /closing|closed/i.test(e.message || ''));
+function forget(db) { if (!db || dbConn === db) { dbConn = null; dbp = null; } try { db && db.close(); } catch { } }
 
 // Choisit la base du compte connecté (à appeler avant tout accès)
 export function useAccount(key) {
   DB_NAME = 'pdfipad-u-' + key;
-  dbp = null;
+  dbp = null; dbConn = null;
 }
 export function deleteDatabase(name = DB_NAME) {
   return new Promise(async (resolve) => {
     try { if (name === DB_NAME && dbp) (await dbp).close(); } catch { }
-    if (name === DB_NAME) dbp = null;
+    if (name === DB_NAME) { dbp = null; dbConn = null; }
     const r = indexedDB.deleteDatabase(name);
     r.onsuccess = r.onerror = r.onblocked = () => resolve();
   });
@@ -49,16 +61,29 @@ export function deleteDatabase(name = DB_NAME) {
 function wrap(req) {
   return new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
 }
-async function tx(store, mode, fn) {
-  const db = await open();
+function tx1(db, store, mode, fn) {
   return new Promise((resolve, reject) => {
-    const t = db.transaction(store, mode);
+    const t = db.transaction(store, mode); // lève InvalidStateError si la connexion a été fermée
     let out;
     Promise.resolve(fn(t.objectStore(store))).then(v => { out = v; }, reject);
     t.oncomplete = () => resolve(out);
     t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error);
+    t.onabort = () => reject(t.error || new DOMException('Transaction interrompue', 'AbortError'));
   });
+}
+async function tx(store, mode, fn) {
+  // si l'iPad a fermé la base, on la rouvre et on refait l'opération (jusqu'à quatre essais)
+  for (let attempt = 0; ; attempt++) {
+    const db = await open();
+    try {
+      return await tx1(db, store, mode, fn);
+    } catch (e) {
+      const closed = isClosed(e) || (e && e.name === 'AbortError' && dbConn !== db);
+      if (!closed || attempt >= 3) throw e;
+      forget(db);
+      await new Promise(r => setTimeout(r, 60 * (attempt + 1)));
+    }
+  }
 }
 
 export const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2));

@@ -977,7 +977,12 @@ class Editor {
     $('[data-a=undo]', this.root).disabled = !this.undoStack.length;
     $('[data-a=redo]', this.root).disabled = !this.redoStack.length;
   }
-  save = debounce(() => S.setDocState(this.st).catch(e => toast('Sauvegarde impossible : ' + e.message)), 400);
+  save = debounce(() => S.setDocState(this.st).then(() => { this._saveErrAt = 0; }).catch(e => {
+    // un seul message toutes les 15 s, pas un par trait
+    if (Date.now() - (this._saveErrAt || 0) < 15000) return;
+    this._saveErrAt = Date.now();
+    toast('Sauvegarde impossible : ' + e.message, 5000);
+  }), 400);
 
   // Intègre les annotations dans le fichier (l'original est conservé pour pouvoir continuer à éditer)
   async bake({ silent } = {}) {
