@@ -8,7 +8,7 @@ import { sanitizeWinAnsi } from '../convert.js';
 // getBytes(docKey) -> Uint8Array du PDF source ('main' ou id de PDF inséré)
 export async function exportDoc(st, getBytes, { annotations = true, pageIds = null, onProgress } = {}) {
   const L = await pdflib();
-  const { PDFDocument, StandardFonts, rgb, degrees, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, PDFName, PDFString, PDFHexString } = L;
+  const { PDFDocument, StandardFonts, rgb, degrees, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, setLineJoin, LineJoinStyle, PDFName, PDFString, PDFHexString } = L;
   const out = await PDFDocument.create();
   const srcDocs = {};
   const src = async key => (srcDocs[key] ||= await PDFDocument.load(await getBytes(key), { ignoreEncryption: true, updateMetadata: false }));
@@ -85,7 +85,9 @@ export async function exportDoc(st, getBytes, { annotations = true, pageIds = nu
     const Hv = vp.height;
     // Repère « page affichée, y vers le haut » → espace utilisateur PDF
     const cm = mul([1, 0, 0, -1, 0, Hv], invert(vp.transform));
-    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...cm));
+    // Angles arrondis comme à l'écran (stroke-linejoin="round") : sans cela le PDF utilise des angles
+    // « en onglet », et chaque petit zigzag du Pencil devient une longue pointe (bavure) à l'export
+    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...cm), setLineJoin(LineJoinStyle.Round));
     const scale = pg.scale || st.scale;
     const notes = [];
     const userRect = (o) => {
