@@ -25,7 +25,11 @@ Gestionnaire de documents et éditeur PDF pour iPad Pro, sous forme de web app i
 - Police par défaut : Arial.
 
 Fonctions :
-- Stylo sensible à la pression de l'Apple Pencil, surligneur, gomme. Mode « Pencil uniquement » : le doigt fait défiler.
+- Stylo sensible à la pression de l'Apple Pencil, surligneur, gomme. Mode « Pencil uniquement » (automatique dès que le Pencil a servi sur l'iPad) :
+  - la main posée sur l'écran est ignorée ;
+  - deux doigts déplacent et zooment ;
+  - le Pencil a toujours la priorité : dès qu'il touche l'écran, aucun pincement ni défilement n'est possible ;
+  - avec l'outil Main, un doigt fait défiler.
 - Texte enrichi : police, taille, gras, italique, souligné, barré, alignement, couleur, fond et bordure. Bulles d'annotation, notes (exportées comme vrais commentaires PDF).
 - Formes : ligne, flèche, rectangle, ellipse, polygone, polyligne, nuage de révision. Trait plein ou pointillé, remplissage, opacité.
 - Surligner, souligner, barrer ou onduler le texte du document.

@@ -326,7 +326,7 @@ class Editor {
       const sub = $('.tsub', b); if (sub) sub.innerHTML = icon(TOOLS[this.lastTool.shape].icon, 14);
     }
     const f = $('.ed-finger', this.root);
-    if (f) { f.classList.toggle('on', this.fingerAllowed()); f.innerHTML = icon(this.fingerAllowed() ? 'fingerDraw' : 'pencilOnly'); f.title = this.fingerAllowed() ? 'Dessin au doigt activé' : 'Apple Pencil uniquement (le doigt fait défiler)'; }
+    if (f) { f.classList.toggle('on', this.fingerAllowed()); f.innerHTML = icon(this.fingerAllowed() ? 'fingerDraw' : 'pencilOnly'); f.title = this.fingerAllowed() ? 'Dessin au doigt activé' : 'Apple Pencil uniquement (main posée ignorée, deux doigts pour déplacer)'; }
     const sn = $('.ed-snapgrp', this.root);
     if (sn) { const on = this.snapCfg().on; sn.classList.toggle('on', on); $('.ed-snap', sn).title = on ? 'Accrochage aux objets : activé' : 'Accrochage aux objets : désactivé'; }
   }
@@ -478,14 +478,17 @@ class Editor {
   }
   fingerAllowed() {
     const m = this.prefs.finger || 'auto';
-    return m === 'on' || (m === 'auto' && !this.penSeen);
+    // « auto » : dès qu'un Apple Pencil a servi sur cet appareil, le doigt ne dessine plus
+    return m === 'on' || (m === 'auto' && !this.penSeen && !this.prefs.penSeen);
   }
+  // Mode Apple Pencil hors outil Main : la main posée ne fait rien, deux doigts déplacent et zooment
+  palmMode() { return !this.fingerAllowed() && this.tool !== 'pan'; }
   async toggleFinger() {
     const cur = this.fingerAllowed();
     this.prefs.finger = cur ? 'off' : 'on';
     await S.setSetting('prefs', this.prefs);
     this.refreshToolbar();
-    toast(cur ? 'Apple Pencil uniquement : le doigt fait défiler' : 'Dessin au doigt activé');
+    toast(cur ? 'Apple Pencil uniquement : la main posée est ignorée — déplacez et zoomez à deux doigts' : 'Dessin au doigt activé : un doigt dessine, deux doigts déplacent et zooment', 3500);
   }
 
   setTool(t) {
@@ -651,32 +654,62 @@ class Editor {
     window.addEventListener('resize', this.onResize = debounce(() => this.scheduleRender(), 200));
 
     // --- Pincement (tactile) : zoom + déplacement à deux doigts
+    // Sur iPad, l'Apple Pencil est aussi un « toucher » (touchType 'stylus') : la main posée + le Pencil
+    // ne doivent jamais être pris pour un pincement. Seuls deux vrais doigts déplacent / zooment.
     const sc = this.scroller;
     let pinch = null;
+    const isPalm = t => (t.radiusX || 0) > 32; // grande surface de contact : paume, pas un doigt
+    const fingers = tl => [...tl].filter(t => t.touchType !== 'stylus' && !isPalm(t));
+    const hasStylus = tl => [...tl].some(t => t.touchType === 'stylus');
+    const byId = (tl, id) => [...tl].find(t => t.identifier === id);
+    const abortPinch = () => { pinch = null; this.pagesEl.style.transform = ''; this.pagesEl.style.transformOrigin = ''; };
+    this.abortPinch = () => { if (pinch) abortPinch(); };
     sc.addEventListener('touchstart', (e) => {
       const t = e.touches;
-      if (t.length === 2) {
+      // le Pencil est posé (ou un trait au Pencil est en cours) : rien ne doit bouger
+      if (hasStylus(t) || this.gesture?.type === 'pen') {
+        if (pinch) abortPinch();
+        if (t.length > 1 || this.palmMode() || this.wantsTouch(t[t.length - 1])) e.preventDefault();
+        return;
+      }
+      const f = fingers(t);
+      if (f.length >= 2) {
         e.preventDefault();
-        this.cancelGesture();
-        const r = sc.getBoundingClientRect();
-        const cx = (t[0].clientX + t[1].clientX) / 2 - r.left, cy = (t[0].clientY + t[1].clientY) / 2 - r.top;
-        pinch = { d0: Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY), cx0: cx, cy0: cy, cx, cy, s: 1, sl: sc.scrollLeft, stp: sc.scrollTop };
+        if (pinch) return;
+        if (this.gesture && this.gesture.type !== 'pen') this.cancelGesture();
+        const [a, b] = f, r = sc.getBoundingClientRect();
+        const cx = (a.clientX + b.clientX) / 2 - r.left, cy = (a.clientY + b.clientY) / 2 - r.top;
+        pinch = { ids: [a.identifier, b.identifier], d0: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1, cx0: cx, cy0: cy, cx, cy, s: 1, sl: sc.scrollLeft, stp: sc.scrollTop };
         this.pagesEl.style.transformOrigin = `${cx + sc.scrollLeft}px ${cy + sc.scrollTop}px`;
         return;
       }
-      if (t.length === 1 && this.wantsTouch(t[0])) e.preventDefault();
+      // mode Apple Pencil : la main (un doigt, la paume) ne fait pas défiler la page
+      if (t.length >= 1 && (this.palmMode() || (t.length === 1 && this.wantsTouch(t[0])))) e.preventDefault();
+      this._palm0 = t.length === 1 && this.palmMode() ? { x: t[0].clientX, y: t[0].clientY, t: performance.now() } : null;
     }, { passive: false });
     sc.addEventListener('touchmove', (e) => {
-      if (!pinch || e.touches.length < 2) { if (this.gesture && this.gesture.touchLock) e.preventDefault(); return; }
+      if (!pinch) {
+        if ((this.gesture && this.gesture.touchLock) || this.palmMode() || hasStylus(e.touches)) e.preventDefault();
+        // un doigt qui glisse franchement sans Pencil : on explique comment déplacer la page (une fois)
+        const p0 = this._palm0, t0 = e.touches[0];
+        if (p0 && !this._palmHinted && e.touches.length === 1 && !hasStylus(e.touches) && !this.gesture && Math.hypot(t0.clientX - p0.x, t0.clientY - p0.y) > 80 && performance.now() - p0.t < 1200) {
+          this._palmHinted = true;
+          toast('Mode Apple Pencil : la main est ignorée. Déplacez et zoomez à deux doigts, ou prenez l’outil Main.', 4000);
+        }
+        return;
+      }
       e.preventDefault();
-      const t = e.touches, r = sc.getBoundingClientRect();
-      const d = Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+      if (hasStylus(e.touches)) { abortPinch(); return; }
+      const a = byId(e.touches, pinch.ids[0]), b = byId(e.touches, pinch.ids[1]);
+      if (!a || !b) return;
+      const r = sc.getBoundingClientRect();
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
       pinch.s = Math.max(0.1 / this.zoom, Math.min(16 / this.zoom, d / pinch.d0));
-      pinch.cx = (t[0].clientX + t[1].clientX) / 2 - r.left; pinch.cy = (t[0].clientY + t[1].clientY) / 2 - r.top;
+      pinch.cx = (a.clientX + b.clientX) / 2 - r.left; pinch.cy = (a.clientY + b.clientY) / 2 - r.top;
       this.pagesEl.style.transform = `translate(${pinch.cx - pinch.cx0}px, ${pinch.cy - pinch.cy0}px) scale(${pinch.s})`;
     }, { passive: false });
     const endPinch = (e) => {
-      if (!pinch || e.touches.length >= 2) return;
+      if (!pinch || (byId(e.touches, pinch.ids[0]) && byId(e.touches, pinch.ids[1]))) return;
       const p = pinch; pinch = null;
       this.pagesEl.style.transform = ''; this.pagesEl.style.transformOrigin = '';
       // point de contenu sous le centre initial → doit se retrouver sous le centre final
@@ -1049,7 +1082,15 @@ class Editor {
   //  Gestes : stylet, doigt, souris
   // =====================================================================
   onDown(e) {
-    if (e.pointerType === 'pen') { this.penSeen = true; this.refreshToolbar(); }
+    if (e.pointerType === 'pen') {
+      if (!this.penSeen) { this.penSeen = true; this.refreshToolbar(); }
+      if (!this.prefs.penSeen) { this.prefs.penSeen = true; S.setSetting('prefs', this.prefs); }
+      // le Pencil passe avant la main : un toucher de la main en cours est abandonné, un pincement aussi
+      if (this.gesture && this.gesture.type === 'touch') this.cancelGesture();
+      this.abortPinch && this.abortPinch();
+    }
+    // mode Apple Pencil : la main posée sur l'écran est ignorée (deux doigts pour déplacer / zoomer)
+    if (e.pointerType === 'touch' && this.palmMode()) return;
     this.ptrType = e.pointerType; // tolérance de sélection adaptée au doigt / stylet / souris
     if (e.button && e.button !== 0) return;
     if (e.target.closest('.ed-textedit, .sel-menu')) return;
