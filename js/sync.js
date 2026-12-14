@@ -296,8 +296,11 @@ async function push(rootId, ctx) {
     try {
       const blob = it.dBlob ? await S.getLocalBlob(it.id) : null;
       if (!blob && it.name === it.gname) { const cur = await S.getItem(it.id); if (cur.ver === it.ver) delete cur.dm; await raw.put(cur); continue; }
-      const r = blob ? await D.upload({ id: it.driveId, meta: { name: it.name }, blob: blob.type ? blob : new Blob([blob], { type: it.mime }) })
+      let r = blob ? await D.upload({ id: it.driveId, meta: { name: it.name }, blob: blob.type ? blob : new Blob([blob], { type: it.mime }) })
         : await D.patch(it.driveId, { name: it.name });
+      // version et empreinte indispensables : sans elles, notre propre envoi serait pris pour une modification
+      // faite ailleurs (et le plan partirait en copie « (conflit) ») à la vérification suivante
+      if (!r || !r.version || (blob && !r.md5Checksum)) r = { ...r, ...(await D.get(it.driveId, 'id,name,version,md5Checksum')) };
       const cur = await S.getItem(it.id) || it;
       cur.rv = r.version; cur.md5 = r.md5Checksum || cur.md5; cur.gname = r.name || it.name;
       if (cur.ver === it.ver) { delete cur.dm; delete cur.dBlob; }

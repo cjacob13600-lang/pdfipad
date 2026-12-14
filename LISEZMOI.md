@@ -81,7 +81,11 @@ Barre latérale → **Connexions → Google Drive** : on parcourt tout son Drive
 
 - **La première fois**, touchez **Autoriser l'accès** : Google demande l'accès complet au Drive (autorisation `drive`). Cet accès est optionnel ; sans lui, la bibliothèque PDFipad fonctionne comme avant.
 - **Ouvrir un fichier** : il est téléchargé sur l'appareil et s'ouvre dans l'éditeur. On annote comme d'habitude.
-- **Enregistrement** : à la fermeture, le PDF annoté **remplace le contenu du fichier d'origine** dans le Drive, au même endroit et sous le même nom. Google Drive garde l'historique des versions, ce qui permet de revenir en arrière. Les annotations restent modifiables dans PDFipad, sur tous vos appareils.
+- **Enregistrement automatique** : pendant l'annotation, le PDF annoté **remplace le contenu du fichier d'origine** dans le Drive, au même endroit et sous le même nom.
+  - L'envoi part 20 s après le dernier changement, et au plus tard toutes les 2 min si l'on annote sans pause.
+  - Il part aussi dès que l'app passe en arrière-plan, et à la fermeture du document.
+  - Un envoi interrompu (app fermée, hors ligne) reprend à la réouverture ou au retour du réseau.
+  - La barre du bas indique l'état : « Google Drive : envoi… » puis « à jour (heure) ». Google Drive garde l'historique des versions, ce qui permet de revenir en arrière. Les annotations restent modifiables dans PDFipad, sur tous vos appareils.
 - **Fichier en lecture seule** (partagé sans droit de modification) ou **Google Docs/Sheets/Slides** (convertis en PDF) : les annotations restent dans PDFipad. Le fichier d'origine n'est pas modifié.
 - **Fichier modifié ailleurs** (nouvel indice déposé dans le Drive) : PDFipad le détecte et recharge la nouvelle version. Les annotations non envoyées sont gardées dans une copie « (conflit) ».
 - **Envoyer dans le Drive** : dans un dossier du Drive, touchez **+** pour y déposer des fichiers de l'iPad.

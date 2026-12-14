@@ -7,6 +7,7 @@ import * as M from './model.js';
 import { pageSvg, objSvg } from './render.js';
 import { exportDoc, bytesGetter } from './export.js';
 import { SNAP_MODES, DEFAULT_SNAP, pdfGeometry, annotGeometry, findSnap, markerSvg } from './snap.js';
+import * as Sync from '../sync.js';
 
 // ---------- Outils ----------
 export const TOOLS = {
@@ -149,6 +150,7 @@ class Editor {
       const lastPage = this.st.lastPage ? this.st.pages.findIndex(p => p.id === this.st.lastPage) : 0;
       if (lastPage > 0) requestAnimationFrame(() => this.goToPage(lastPage, false));
       this.setTool('pan');
+      this.watchDriveSync();
     } catch (e) {
       console.error(e);
       b.close();
@@ -946,7 +948,10 @@ class Editor {
     $('.st-page', this.root).textContent = `Page ${i + 1} / ${this.st.pages.length}`;
     $('.st-zoom', this.root).textContent = Math.round(this.zoom * 100) + ' %';
     $('.st-scale', this.root).textContent = pg ? '📏 ' + M.scaleLabel(pg.scale || this.st.scale) : '';
-    $('.ed-sub', this.root).textContent = `${this.st.pages.length} page${this.st.pages.length > 1 ? 's' : ''}${this.dirty ? ' · modifié' : ''}`;
+    const sub = $('.ed-sub', this.root);
+    sub.textContent = `${this.st.pages.length} page${this.st.pages.length > 1 ? 's' : ''}${this.dirty && !this.driveLinked() ? ' · modifié' : ''}${this.driveLabel()}`;
+    sub.classList.toggle('drive-err', this.driveState === 'error');
+    sub.title = this.driveState === 'error' ? this.driveDetail : '';
   }
 
   // =====================================================================
@@ -959,7 +964,7 @@ class Editor {
     this.redoStack = [];
     this.markDirty();
   }
-  markDirty() { this.dirty = true; this.st.dirty = true; this.updateUndo(); this.updateStatus(); this.save(); }
+  markDirty() { this.dirty = true; this.st.dirty = true; this.editSeq = (this.editSeq || 0) + 1; this.updateUndo(); this.updateStatus(); this.save(); this.scheduleDriveSync(); }
   restore(snap) {
     const s = JSON.parse(snap);
     // Pages inchangées (cas courant : annuler un trait, une forme…) : on ne redessine que les annotations,
@@ -985,29 +990,101 @@ class Editor {
   }), 400);
 
   // Intègre les annotations dans le fichier (l'original est conservé pour pouvoir continuer à éditer)
-  async bake({ silent } = {}) {
+  async bake({ silent, auto } = {}) {
+    if (this._bakeP) await this._bakeP.catch(() => { }); // un enregistrement automatique est en cours : on l'attend
     if (!this.dirty && !silent) return;
     const b = silent ? null : busy('Enregistrement…');
-    try {
+    const seq = this.editSeq || 0;
+    const run = (async () => {
       if (this.st.mainBlob === this.item.id) {
         const orig = await S.getBlob(this.item.id);
         await S.putBlob('orig:' + this.item.id, orig);
         this.st.mainBlob = 'orig:' + this.item.id;
       }
       const bytes = await exportDoc(this.st, bytesGetter(this.st), { onProgress: (i, n) => b && b.set(`Enregistrement… page ${i}/${n}`) });
-      this.st.dirty = false;
+      // des traits ajoutés pendant l'intégration restent « à envoyer »
+      const unchanged = (this.editSeq || 0) === seq;
+      this.st.dirty = !unchanged;
       await S.setDocState(this.st);
       await S.replaceBlob(this.item.id, new Blob([bytes], { type: 'application/pdf' }));
-      this.dirty = false;
+      if (unchanged) this.dirty = false;
+      if (this.driveLinked()) this.setDriveState('sending');
       this.updateStatus();
+      if (!unchanged) this.scheduleDriveSync();
+    })();
+    this._bakeP = run;
+    try {
+      await run;
     } catch (e) {
       console.error(e);
-      toast('Erreur à l’enregistrement : ' + e.message, 5000);
+      if (auto) this.setDriveState('error', e.message);
+      else toast('Erreur à l’enregistrement : ' + e.message, 5000);
       throw e;
-    } finally { b && b.close(); }
+    } finally { b && b.close(); if (this._bakeP === run) this._bakeP = null; }
+  }
+
+  // ---------- Synchronisation automatique des plans ouverts depuis Google Drive ----------
+  // Pendant l'annotation, le PDF annoté est intégré et renvoyé dans Google Drive sans attendre la fermeture :
+  // 20 s après le dernier changement, au plus toutes les 2 min si l'on annote sans pause, et dès que l'app passe en arrière-plan.
+  driveLinked() { return !!(this.item.ext && this.item.driveId && !this.item.ro); }
+  scheduleDriveSync(delay) {
+    if (!this.driveLinked() || this.isClosing) return;
+    const IDLE = 20_000, MAX = 120_000, now = Date.now();
+    this._dsFirst ||= now;
+    const wait = delay ?? Math.max(1000, Math.min(IDLE, this._dsFirst + MAX - now));
+    clearTimeout(this._dsT);
+    this._dsT = setTimeout(() => this.driveSyncNow(), wait);
+    if (this.driveState !== 'baking') this.setDriveState('pending');
+  }
+  async driveSyncNow() {
+    clearTimeout(this._dsT);
+    if (!this.driveLinked() || !this.dirty || this.isClosing) return;
+    // ne pas interrompre un trait, une saisie de texte ou un tracé multi-points
+    if (this.gesture || this.editing || this.multi) { this._dsT = setTimeout(() => this.driveSyncNow(), 3000); return; }
+    if (this._bakeP) return;
+    this._dsFirst = 0;
+    this.setDriveState('baking');
+    try { await this.bake({ silent: true, auto: true }); } catch { this._dsT = setTimeout(() => this.driveSyncNow(), 30_000); }
+  }
+  setDriveState(state, detail = '') {
+    this.driveState = state; this.driveDetail = detail;
+    if (state === 'ok') this.driveOkAt = Date.now();
+    this.updateStatus();
+  }
+  driveLabel() {
+    if (!this.driveLinked()) return '';
+    const t = d => new Date(d).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    switch (this.driveState) {
+      case 'pending': return ' · Google Drive : envoi automatique dans un instant';
+      case 'baking': case 'sending': return ' · Google Drive : envoi…';
+      case 'ok': return ` · Google Drive : à jour (${t(this.driveOkAt)})`;
+      case 'offline': return ' · Google Drive : hors ligne, envoi au retour du réseau';
+      case 'error': return ' · Google Drive : envoi en échec, nouvel essai bientôt';
+      default: return '';
+    }
+  }
+  // Suit la synchronisation générale pour savoir quand le fichier est réellement arrivé dans Google Drive
+  watchDriveSync() {
+    if (!this.driveLinked()) return;
+    this._unSync = Sync.onStatus(async (st) => {
+      if (!['sending', 'error', 'offline'].includes(this.driveState)) return;
+      if (st.state === 'ok') {
+        const it = await S.getItem(this.item.id);
+        if (it && !it.dBlob) this.setDriveState(this.dirty ? 'pending' : 'ok');
+      } else if (st.state === 'offline') this.setDriveState('offline');
+      else if (st.state === 'error' || st.state === 'auth') this.setDriveState('error', st.msg);
+    });
+    this._onHide = () => { if (document.visibilityState === 'hidden' && this.dirty) this.driveSyncNow(); };
+    document.addEventListener('visibilitychange', this._onHide);
+    // l'app a été fermée avant l'envoi : on reprend à l'ouverture
+    if (this.st.dirty) { this.dirty = true; this.scheduleDriveSync(4000); }
   }
 
   async close() {
+    this.isClosing = true;
+    clearTimeout(this._dsT);
+    if (this._onHide) document.removeEventListener('visibilitychange', this._onHide);
+    if (this._unSync) this._unSync();
     this.commitTextEdit();
     this.finishMulti();
     await S.setDocState(this.st);

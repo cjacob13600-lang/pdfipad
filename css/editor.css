@@ -197,6 +197,7 @@
 .ed-finger.on { background: var(--accent-soft); }
 .ed-status .ed-name { font-weight: 600; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 30%; }
 .ed-status .ed-sub { color: var(--fg3); white-space: nowrap; }
+.ed-status .ed-sub.drive-err { color: var(--danger); }
 
 .ed-doctabs { display: flex; background: var(--bg2); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .ed-doctabs::-webkit-scrollbar { display: none; }
