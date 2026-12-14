@@ -150,6 +150,7 @@ class Editor {
       const lastPage = this.st.lastPage ? this.st.pages.findIndex(p => p.id === this.st.lastPage) : 0;
       if (lastPage > 0) requestAnimationFrame(() => this.goToPage(lastPage, false));
       this.setTool('pan');
+      S.openDocs.add(this.item.id);
       this.watchDriveSync();
     } catch (e) {
       console.error(e);
@@ -734,6 +735,10 @@ class Editor {
     sc.addEventListener('pointermove', (e) => this.onMove(e));
     sc.addEventListener('pointerup', (e) => this.onUp(e));
     sc.addEventListener('pointercancel', (e) => this.onCancel(e));
+    // lever reçu hors de la zone du document (barre d'outils, message…) : le geste se termine quand même
+    this._winUp = (e) => { if (this.gesture && this.gesture.id === e.pointerId) (e.type === 'pointerup' ? this.onUp(e) : this.onCancel(e)); };
+    window.addEventListener('pointerup', this._winUp);
+    window.addEventListener('pointercancel', this._winUp);
     sc.addEventListener('dblclick', (e) => this.onDouble(e));
     sc.addEventListener('contextmenu', (e) => e.preventDefault());
   }
@@ -1091,6 +1096,8 @@ class Editor {
     if (this.dirty) { try { await this.bake(); } catch { if (!(await confirmDlg('L’enregistrement dans le fichier a échoué. Vos annotations restent conservées dans l’application. Fermer quand même ?', { ok: 'Fermer' }))) return; } }
     document.removeEventListener('keydown', this.keyHandler);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('pointerup', this._winUp);
+    window.removeEventListener('pointercancel', this._winUp);
     this.io.disconnect();
     for (const pe of this.pageEls.values()) this.freePage(pe);
     for (const u of this.assetUrls.values()) if (u.startsWith('blob:')) URL.revokeObjectURL(u);
@@ -1098,6 +1105,8 @@ class Editor {
     this.root.remove();
     closeMenus();
     ED = null;
+    S.openDocs.delete(this.item.id);
+    if (this.item.ext && this.item.driveId) Promise.resolve(Sync.checkLinkedSoon()).catch(() => { });
     this._resolveClosed();
   }
 
@@ -1168,7 +1177,8 @@ class Editor {
       if (!this.penSeen) { this.penSeen = true; this.refreshToolbar(); }
       if (!this.prefs.penSeen) { this.prefs.penSeen = true; S.setSetting('prefs', this.prefs); }
       // le Pencil passe avant la main : un toucher de la main en cours est abandonné, un pincement aussi
-      if (this.gesture && this.gesture.type === 'touch') this.cancelGesture();
+      // un geste resté en suspens (lever du doigt ou du stylet jamais reçu) ne doit jamais bloquer le Pencil
+      if (this.gesture && (this.gesture.type === 'touch' || this.gesture.id !== e.pointerId)) this.cancelGesture();
       this.abortPinch && this.abortPinch();
     }
     // mode Apple Pencil : la main posée sur l'écran est ignorée (deux doigts pour déplacer / zoomer)

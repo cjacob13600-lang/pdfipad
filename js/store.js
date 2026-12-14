@@ -233,13 +233,32 @@ export async function getFile(id) {
   return new File([blob], item.name, { type: item.mime, lastModified: item.modified });
 }
 
+// Lecture-modification-écriture d'un élément dans UNE seule transaction : aucune autre écriture
+// (synchronisation, éditeur) ne peut s'intercaler et être écrasée par une copie périmée.
+// fn reçoit l'élément à jour et le modifie (sans attendre quoi que ce soit).
+export function patchItem(id, fn) {
+  return tx('items', 'readwrite', s => new Promise((res, rej) => {
+    const r = s.get(id);
+    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const cur = r.result;
+      if (!cur) { res(null); return; }
+      const out = fn(cur) || cur;
+      const w = s.put(out);
+      w.onsuccess = () => res(out); w.onerror = () => rej(w.error);
+    };
+  }));
+}
+// Documents ouverts dans l'éditeur : la synchronisation ne doit jamais les remplacer pendant l'édition
+export const openDocs = new Set();
+
 export async function replaceBlob(id, blob) {
-  const item = await getItem(id);
-  item.size = blob.size; item.modified = Date.now();
-  delete item.nb;
-  mark(item, { blob: true });
   await db.put('blobs', { id, blob });
-  await db.put('items', item);
+  const item = await patchItem(id, it => {
+    it.size = blob.size; it.modified = Date.now();
+    delete it.nb;
+    mark(it, { blob: true });
+  });
   await db.del('thumbs', id);
   notify({ type: 'update', item }); kick();
   return item;

@@ -21,18 +21,32 @@ const notice = (msg) => window.dispatchEvent(new CustomEvent('pdfipad:notice', {
 
 // ---------- Fichiers ouverts depuis Google Drive : suivre les changements de l'original ----------
 let lastLinkedCheck = 0;
+const warnedConflict = new Set();
+// Contenu Drive envoyé par PDFipad (cet appareil ou un autre) : marque laissée dans le fichier, ou empreinte retenue ici
+const isOurs = (r, mineList) => !!r.md5Checksum && ((mineList || []).includes(r.md5Checksum) || r.appProperties?.pdfipadMd5 === r.md5Checksum);
 async function checkLinked(force) {
   if (!force && Date.now() - lastLinkedCheck < 180_000) return false;
   lastLinkedCheck = Date.now();
   let changed = false;
-  for (const l of (await S.allItems()).filter(i => i.ext && i.driveId)) {
+  const mine = await S.kvGet('sync:mine', {});
+  for (const l0 of (await S.allItems()).filter(i => i.ext && i.driveId)) {
+    // plan ouvert dans l'éditeur : on ne le remplace jamais sous les doigts (vérifié à la fermeture)
+    if (S.openDocs.has(l0.id)) continue;
     let r;
-    try { r = await D.get(l.driveId, 'id,name,md5Checksum,version,trashed,capabilities(canEdit)'); }
+    try { r = await D.get(l0.driveId, 'id,name,md5Checksum,version,trashed,capabilities(canEdit),appProperties'); }
     catch (e) { if (e.auth || e.offline) throw e; r = e.status === 404 ? null : undefined; }
+    const l = await S.getItem(l0.id); // relu après l'attente réseau : l'éditeur a pu l'enregistrer entre-temps
+    if (!l || S.openDocs.has(l.id)) continue;
     if (r === undefined || (r && r.version === l.rv)) continue;
     if (!r || r.trashed) {
       // supprimé de Drive : le fichier reste dans PDFipad, mais n'est plus lié
-      if (!l.ro) { l.ro = true; await raw.put(l); changed = true; notice(`« ${l.name} » a été supprimé de Google Drive : la copie de PDFipad est conservée en lecture seule.`); }
+      if (!l.ro) { await S.patchItem(l.id, x => { x.ro = true; }); changed = true; notice(`« ${l.name} » a été supprimé de Google Drive : la copie de PDFipad est conservée en lecture seule.`); }
+      continue;
+    }
+    // contenu envoyé par PDFipad lui-même (sur cet appareil) : ce n'est pas une modification faite ailleurs
+    const ours = isOurs(r, mine[l.id]);
+    if (r.md5Checksum && r.md5Checksum !== l.md5 && ours) {
+      await S.patchItem(l.id, x => { x.rv = r.version; x.md5 = r.md5Checksum; x.gname = r.name; x.ro = r.capabilities?.canEdit === false; });
       continue;
     }
     l.ro = r.capabilities?.canEdit === false;
@@ -45,12 +59,13 @@ async function checkLinked(force) {
       // Le contenu a changé ailleurs (nouvel indice…) : il devient la nouvelle base, les annotations modifiables précédentes sont retirées
       await S.db.del('blobs', l.id); await S.db.del('thumbs', l.id); await S.db.del('docs', l.id);
       const tomb = await S.kvGet('sync:del', []);
-      if (l.stId) { tomb.push({ id: l.stId, app: true }); delete l.stId; delete l.stRv; }
+      if (l.stId) tomb.push({ id: l.stId, app: true });
       await S.kvSet('sync:del', tomb);
-      delete l.dBlob; delete l.dState; l.nb = true;
+      await S.patchItem(l.id, x => { delete x.stId; delete x.stRv; delete x.dBlob; delete x.dState; x.nb = true; });
     }
-    l.rv = r.version; l.md5 = r.md5Checksum; l.size = l.size; l.name = l.dm ? l.name : r.name; l.gname = r.name;
-    await raw.put(l); changed = true;
+    const ro = l.ro;
+    await S.patchItem(l.id, x => { x.rv = r.version; x.md5 = r.md5Checksum; x.ro = ro; if (!x.dm) x.name = r.name; x.gname = r.name; });
+    changed = true;
   }
   return changed;
 }
@@ -291,25 +306,43 @@ async function push(rootId, ctx) {
   for (const it0 of (await S.allItems()).filter(i => i.ext && (i.dBlob || i.dm))) {
     const it = await S.getItem(it0.id);
     if (!it) continue;
-    if (!it.driveId || it.ro) { delete it.dm; delete it.dBlob; await raw.put(it); continue; }
+    if (!it.driveId || it.ro) { await S.patchItem(it.id, x => { delete x.dm; delete x.dBlob; }); continue; }
     setStatus({ progress: 'Enregistrement dans Google Drive : ' + it.name });
     try {
       const blob = it.dBlob ? await S.getLocalBlob(it.id) : null;
-      if (!blob && it.name === it.gname) { const cur = await S.getItem(it.id); if (cur.ver === it.ver) delete cur.dm; await raw.put(cur); continue; }
+      if (!blob && it.name === it.gname) { await S.patchItem(it.id, x => { if (x.ver === it.ver) delete x.dm; }); continue; }
+      const mine = await S.kvGet('sync:mine', {});
+      if (blob) {
+        // Le fichier a-t-il été changé dans Drive par quelqu'un d'autre depuis notre dernier envoi ?
+        // Dans ce cas on n'écrase pas sa version : la vérification des fichiers liés s'en charge (copie « (conflit) »),
+        // à la fermeture du plan s'il est ouvert.
+        const remote = await D.get(it.driveId, 'version,md5Checksum,appProperties,lastModifyingUser(me)');
+        const byUs = isOurs(remote, mine[it.id]) || remote.lastModifyingUser?.me === true;
+        if (remote.md5Checksum && remote.md5Checksum !== it.md5 && !byUs) {
+          lastLinkedCheck = 0;
+          if (!warnedConflict.has(it.id)) { warnedConflict.add(it.id); notice(`« ${it.name} » a été modifié dans Google Drive par ailleurs : vos annotations ne l'écraseront pas. Fermez le plan pour les garder en copie « (conflit) » et récupérer la nouvelle version.`); }
+          continue;
+        }
+      }
       let r = blob ? await D.upload({ id: it.driveId, meta: { name: it.name }, blob: blob.type ? blob : new Blob([blob], { type: it.mime }) })
         : await D.patch(it.driveId, { name: it.name });
       // version et empreinte indispensables : sans elles, notre propre envoi serait pris pour une modification
       // faite ailleurs (et le plan partirait en copie « (conflit) ») à la vérification suivante
       if (!r || !r.version || (blob && !r.md5Checksum)) r = { ...r, ...(await D.get(it.driveId, 'id,name,version,md5Checksum')) };
-      const cur = await S.getItem(it.id) || it;
-      cur.rv = r.version; cur.md5 = r.md5Checksum || cur.md5; cur.gname = r.name || it.name;
-      if (cur.ver === it.ver) { delete cur.dm; delete cur.dBlob; }
-      await raw.put(cur); sent++;
+      // on retient les empreintes de nos propres envois : ici, et dans le fichier Drive lui-même (reconnu sur tous les appareils)
+      if (r.md5Checksum) {
+        const m = await S.kvGet('sync:mine', {}); m[it.id] = [...(m[it.id] || []).filter(x => x !== r.md5Checksum), r.md5Checksum].slice(-20); await S.kvSet('sync:mine', m);
+        if (blob) { try { const p = await D.patch(it.driveId, { appProperties: { pdfipadMd5: r.md5Checksum } }); if (p?.version) r.version = p.version; } catch (e) { if (e.auth || e.offline) throw e; } }
+      }
+      await S.patchItem(it.id, cur => {
+        cur.rv = r.version; cur.md5 = r.md5Checksum || cur.md5; cur.gname = r.name || it.name;
+        if (cur.ver === it.ver) { delete cur.dm; delete cur.dBlob; }
+      });
+      sent++;
     } catch (e) {
       if (e.status !== 403 && e.status !== 404) throw e;
       // lecture seule ou fichier supprimé : les annotations restent dans PDFipad
-      const cur = await S.getItem(it.id) || it;
-      cur.ro = true; delete cur.dm; delete cur.dBlob; await raw.put(cur);
+      const cur = await S.patchItem(it.id, x => { x.ro = true; delete x.dm; delete x.dBlob; }) || it;
       S.notify({ type: 'update', item: cur });
       notice(`« ${it.name} » est en lecture seule dans Google Drive : les annotations restent dans PDFipad. Utilisez « Dupliquer » pour en garder une copie modifiable.`);
     }
@@ -394,6 +427,8 @@ async function prefetch() {
 
 // ---------- Orchestration ----------
 let running = null, again = false, forceLinked = false;
+// Plan lié refermé : on vérifie tout de suite s'il a changé dans Drive pendant qu'il était ouvert
+export function checkLinkedSoon() { lastLinkedCheck = 0; return syncNow(); }
 export function syncNow({ full = false } = {}) {
   if (full) forceLinked = true;
   if (running) { again = true; return running; }
